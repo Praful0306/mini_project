@@ -1,0 +1,10 @@
+.env
+.env.*
+.firebase-admin.json
+*firebase-adminsdk*.json
+service-account*.json
+.git
+__pycache__
+*.pyc
+frontend/node_modules
+frontend/.env*

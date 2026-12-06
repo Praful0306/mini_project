@@ -4,3 +4,12 @@ __pycache__/
 .venv/
 skinenv/
 *.zip
+.env
+.env.*
+!.env.example
+.firebase/
+*firebase-adminsdk*.json
+.firebase-admin.json
+service-account*.json
+frontend/node_modules/
+frontend/dist/

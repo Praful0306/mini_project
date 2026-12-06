@@ -1,17 +1,25 @@
 """Redesigned web front end for AI-Based Skin Disease Detection. Runs locally."""
 import base64
+import functools
 import io
+import json
 import math
 import os
+import re
+import threading
 import urllib.parse
 from pathlib import Path
 
 import requests
 import torch
-from flask import Flask, jsonify, request
+from flask import Flask, jsonify, request, send_from_directory
 from PIL import Image, ImageOps
 from torch import nn
 from torchvision import models, transforms
+
+import neon_vault
+
+Image.MAX_IMAGE_PIXELS = 25_000_000
 
 MODEL_FILE = Path(__file__).parent / "skin_model_clean.pt"
 if not MODEL_FILE.exists():
@@ -20,12 +28,17 @@ if not MODEL_FILE.exists():
         MODEL_FILE = _alt_model
 
 # Load the model once, when the app starts
-saved = torch.load(MODEL_FILE, map_location="cpu")
+saved = torch.load(MODEL_FILE, map_location="cpu", weights_only=True)
 CLASSES = saved["classes"]
 model = models.efficientnet_b0()
 model.classifier[1] = nn.Linear(model.classifier[1].in_features, len(CLASSES))
 model.load_state_dict(saved["state"])
 model.eval()
+for p in model.parameters():
+    p.requires_grad_(False)
+
+INFER_LOCK = threading.Lock()
+HIGH_RISK_CLASSES = {"Melanoma", "Squamous cell carcinoma", "Actinic keratosis"}
 
 prepare = transforms.Compose([
     transforms.Resize(256),
@@ -96,12 +109,16 @@ def performance():
         hit = MATRIX[i][i]
         total = sum(MATRIX[i])
         guessed = sum(r[i] for r in MATRIX)
-        rows.append({"name": name, "precision": hit / guessed, "recall": hit / total,
-                     "f1": 2 * hit / (total + guessed), "info": INFO.get(name, "")})
+        precision = hit / guessed if guessed else 0.0
+        recall = hit / total if total else 0.0
+        f1 = 2 * hit / (total + guessed) if (total + guessed) else 0.0
+        rows.append({"name": name, "precision": precision, "recall": recall,
+                     "f1": f1, "info": INFO.get(name, "")})
     correct = sum(MATRIX[i][i] for i in range(len(CLASSES)))
     count = sum(map(sum, MATRIX))
+    macro_f1 = sum(r["f1"] for r in rows) / len(rows) if rows else 0.0
     return {"rows": rows, "matrix": MATRIX, "correct": correct, "count": count,
-            "macro_f1": sum(r["f1"] for r in rows) / len(rows)}
+            "macro_f1": macro_f1}
 
 
 def to_data_url(image):
@@ -113,14 +130,15 @@ def to_data_url(image):
 def analyse(image):
     """Return class scores and a Grad-CAM heatmap for the top class."""
     shown = transforms.functional.center_crop(transforms.functional.resize(image, 256), 224)
-    x = prepare(image).unsqueeze(0).requires_grad_(True)
-    maps = model.features(x)
-    out = model.classifier(torch.flatten(model.avgpool(maps), 1))
-    scores = out.softmax(1)[0]
-    grads = torch.autograd.grad(out[0, scores.argmax()], maps)[0]
-    cam = (grads.mean((2, 3), keepdim=True) * maps).sum(1, keepdim=True).relu()
-    cam = nn.functional.interpolate(cam, (224, 224), mode="bilinear", align_corners=False)[0, 0]
-    cam = (cam / cam.max().clamp(min=1e-8)).detach()
+    with INFER_LOCK, torch.enable_grad():
+        x = prepare(image).unsqueeze(0).requires_grad_(True)
+        maps = model.features(x)
+        out = model.classifier(torch.flatten(model.avgpool(maps), 1))
+        scores = out.softmax(1)[0]
+        grads = torch.autograd.grad(out[0, scores.argmax()], maps)[0]
+        cam = (grads.mean((2, 3), keepdim=True) * maps).sum(1, keepdim=True).relu()
+        cam = nn.functional.interpolate(cam, (224, 224), mode="bilinear", align_corners=False)[0, 0]
+        cam = (cam / cam.max().clamp(min=1e-8)).detach()
     mask = transforms.functional.to_pil_image((cam * 0.65).unsqueeze(0))
     heat = Image.composite(Image.new("RGB", shown.size, (255, 230, 0)), shown, mask)
     return scores.detach().tolist(), to_data_url(shown), to_data_url(heat)
@@ -128,6 +146,12 @@ def analyse(image):
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024  # 10 MB
+FRONTEND_DIST = Path(__file__).resolve().parent / "frontend" / "dist"
+
+
+@app.errorhandler(413)
+def file_too_large(_error):
+    return jsonify(error="Picture must be smaller than 10 MB."), 413
 
 PAGE = """<!DOCTYPE html>
 <html lang="en">
@@ -2225,7 +2249,55 @@ fetch("/performance").then(r => r.json()).then(p => {
 
 @app.get("/")
 def home():
+    if (FRONTEND_DIST / "index.html").exists():
+        return send_from_directory(FRONTEND_DIST, "index.html")
     return PAGE
+
+
+@app.get("/legacy")
+def legacy_home():
+    return PAGE
+
+
+def classify_risk(ranked):
+    """Assess clinical follow-up urgency from ranked prediction probabilities."""
+    top1 = ranked[0]
+    top2 = ranked[1] if len(ranked) > 1 else ("", 0.0)
+    top3_names = [n for n, _ in ranked[:3]]
+    malignant_in_top3 = any(n in HIGH_RISK_CLASSES for n in top3_names)
+    malignant_hits = [
+        n for n, s in ranked
+        if n in HIGH_RISK_CLASSES and (n in top3_names or s >= 0.15)
+    ]
+    if malignant_hits:
+        return {
+            "tier": "high",
+            "label": "High Risk — Medical Review Recommended",
+            "reason": (
+                f"High-risk lesion pattern ({', '.join(malignant_hits)}) "
+                "appeared in the top 3 predictions or at >= 15% probability."
+            ),
+            "malignant_in_top3": malignant_in_top3,
+        }
+    if top1[1] < 0.70 or (top1[1] - top2[1]) < 0.20:
+        return {
+            "tier": "moderate",
+            "label": "Moderate / Uncertain — Retake or Consult Doctor",
+            "reason": (
+                f"Top prediction confidence ({top1[1]:.0%}) or margin over the "
+                f"runner-up ({top1[1] - top2[1]:.0%}) is below the high-confidence threshold."
+            ),
+            "malignant_in_top3": malignant_in_top3,
+        }
+    return {
+        "tier": "low",
+        "label": "Low Risk — Routine Monitoring",
+        "reason": (
+            f"High confidence ({top1[1]:.0%}) with clear separation and no "
+            "high-risk class in the top predictions."
+        ),
+        "malignant_in_top3": malignant_in_top3,
+    }
 
 
 @app.post("/predict")
@@ -2234,63 +2306,351 @@ def predict():
     if file is None:
         return jsonify(error="No picture was received."), 400
     try:
-        image = ImageOps.exif_transpose(Image.open(file.stream)).convert("RGB")
+        with Image.open(file.stream) as raw:
+            if raw.format not in {"JPEG", "PNG"}:
+                return jsonify(error="Only JPG and PNG images are supported."), 400
+            image = ImageOps.exif_transpose(raw).convert("RGB")
     except Exception:
         return jsonify(error="That file could not be read as a picture."), 400
 
     scores, shown, heat = analyse(image)
     ranked = sorted(zip(CLASSES, scores), key=lambda pair: -pair[1])
-    return jsonify(shown=shown, heat=heat, results=[
+    risk = classify_risk(ranked)
+    return jsonify(shown=shown, heat=heat, risk=risk, results=[
         {"name": n, "score": v, "info": INFO.get(n, ""),
          "precautions": PRECAUTIONS.get(n, [])} for n, v in ranked
     ])
 
 
-HEADERS = {"User-Agent": "skin-classifier-college-project/1.0"}
+HEADERS = {"User-Agent": "DermaAI-Clinical-Finder/1.0"}
 
 
-def fetch_json(url, data=None):
+def fetch_json(url, data=None, timeout=15):
     if data is None:
-        response = requests.get(url, headers=HEADERS, timeout=20)
+        response = requests.get(url, headers=HEADERS, timeout=timeout)
     else:
-        form = dict(urllib.parse.parse_qsl(data.decode()))
-        response = requests.post(url, data=form, headers=HEADERS, timeout=30)
+        response = requests.post(url, data=data, headers=HEADERS, timeout=timeout)
     response.raise_for_status()
     return response.json()
 
 
-def find_elements(lat, lon, query):
-    """Try two Overpass servers, then fall back to a simpler Nominatim search."""
-    problems = []
-    body = urllib.parse.urlencode({"data": query}).encode()
-    for url in ("https://overpass-api.de/api/interpreter",
-                "https://overpass.private.coffee/api/interpreter"):
+def _extract_osm_address(tags, display_name=""):
+    parts = []
+    for key in ("addr:full", "addr:housenumber", "addr:street", "addr:suburb", "addr:city"):
+        val = str(tags.get(key) or "").strip()
+        if val and val not in parts:
+            parts.append(val)
+    if parts:
+        return ", ".join(parts)[:140]
+    if display_name:
+        segs = [s.strip() for s in str(display_name).split(",") if s.strip()]
+        if len(segs) > 1:
+            return ", ".join(segs[1:4])[:140]
+    return ""
+
+
+def _classify_dermatology_place(tags, name, display_name=""):
+    """Verify facility is a dermatology specialist clinic OR major multispecialty/general hospital."""
+    lower_name = (name or "").strip().lower()
+    if not lower_name:
+        return None
+
+    amenity = str(tags.get("amenity") or "").lower()
+    healthcare = str(tags.get("healthcare") or "").lower()
+    if amenity in ("bus_stop", "pharmacy", "veterinary", "dentist", "fuel", "parking", "bank"):
+        return None
+    if healthcare in ("blood_bank", "pharmacy", "veterinary", "dentist", "laboratory"):
+        return None
+
+    spec_fields = " ".join(
+        str(tags.get(k) or "")
+        for k in (
+            "healthcare:speciality",
+            "medical_specialty",
+            "speciality",
+            "description",
+            "alt_name",
+            "operator",
+        )
+    ).lower()
+    display_lower = (display_name or "").lower()
+    combined = f"{lower_name} {spec_fields} {display_lower}"
+
+    has_spec_tag = any(
+        tok in spec_fields for tok in ("dermatolog", "derma", "skin", "venereolog", "leprolog")
+    )
+    has_name_kw = any(
+        tok in lower_name
+        for tok in (
+            "derma",
+            "skin",
+            "cutis",
+            "cutaneous",
+            "tricholog",
+            "kosmoderma",
+            "oliva",
+            "kaya",
+            "twacha",
+            "charma",
+        )
+    )
+    is_derma_direct = has_spec_tag or has_name_kw
+
+    # Exclude veterinary, non-clinical wards, and unrelated single-specialty clinics unless dermatology-explicit
+    unrelated_kw = (
+        "veterinar",
+        "animal hospital",
+        "pet clinic",
+        "pets clinic",
+        "eye hospital",
+        "eye clinic",
+        "ophthalm",
+        "optom",
+        "dental",
+        "dentist",
+        "orthodont",
+        "maternity",
+        "gynec",
+        "obstetric",
+        "fertility",
+        "ivf",
+        "children hospital",
+        "childrens hospital",
+        "child hospital",
+        "pediatric",
+        "piles",
+        "proctolog",
+        "fistula",
+        "cardiac",
+        "heart institute",
+        "orthopaedic",
+        "orthopedic",
+        "ent ",
+        "ent clinic",
+        "ear nose",
+        "psychiatr",
+        "mental hospital",
+        "rehab",
+        "dialysis",
+        "urolog",
+        "nephrolog",
+        "cancer hospital",
+        "oncology",
+        "diabetes",
+        "diabet",
+        "homeopath",
+        "homoeopath",
+        "ayurved",
+        "unani",
+        "siddha",
+        "naturopath",
+        "blood bank",
+        "bus stop",
+        "bus_stop",
+        "department of ",
+        "casualty",
+        "emergency room",
+        "infectious diseases",
+        "icu",
+        "scan centre",
+        "diagnostic",
+        "pathology",
+    )
+    if any(bad in combined for bad in ("veterinar", "animal hospital", "pet clinic", "pets clinic")):
+        return None
+    if not is_derma_direct and any(bad in lower_name for bad in unrelated_kw):
+        return None
+    if not is_derma_direct and "eye care" in lower_name and "multi" not in lower_name:
+        return None
+
+    # Exclude beauty parlors/spas that lack clinical/dermatology terms
+    if any(shop in lower_name for shop in ("beauty parlour", "beauty parlor", "salon", "spa", "tattoo")) and not (
+        "dermatolog" in combined or "hospital" in lower_name or amenity in ("clinic", "doctors", "hospital")
+    ):
+        return None
+
+    is_hospital = (
+        amenity == "hospital"
+        or healthcare == "hospital"
+        or any(
+            h in lower_name
+            for h in (
+                "hospital",
+                "medical college",
+                "medical sciences",
+                "multispecial",
+                "multi-special",
+                "multi special",
+                "institute of medical",
+                "infirmary",
+            )
+        )
+    )
+
+    if is_derma_direct:
+        has_medical_ctx = (
+            amenity in ("clinic", "doctors", "hospital")
+            or bool(healthcare)
+            or any(
+                med in lower_name
+                for med in (
+                    "dermatolog",
+                    "clinic",
+                    "hospital",
+                    "doctor",
+                    "dr.",
+                    "dr ",
+                    "medical",
+                    "centre",
+                    "center",
+                    "institute",
+                    "care",
+                    "skin",
+                )
+            )
+        )
+        if not has_medical_ctx:
+            return None
+        specialty_type = (
+            "Hospital · Dermatology Checkup"
+            if is_hospital
+            else ("Verified Dermatology Clinic" if has_spec_tag else "Dermatology & Skin Specialist")
+        )
+        return {
+            "is_hospital": is_hospital,
+            "specialty_type": specialty_type,
+        }
+
+    # Include major general / multispecialty / teaching hospitals (which house Dermatology OPDs)
+    if is_hospital and (amenity in ("hospital", "clinic", "") or healthcare == "hospital" or "hospital" in lower_name or "medical sciences" in lower_name):
+        return {
+            "is_hospital": True,
+            "specialty_type": "Hospital · Dermatology OPD Available",
+        }
+
+    return None
+
+
+def _nominatim_bounded_search(lat, lon, radius_km, search_term, limit=25):
+    dlat = (radius_km * 1.12) / 111.0
+    cos_lat = max(0.2, abs(math.cos(math.radians(lat))))
+    dlon = (radius_km * 1.12) / (111.0 * cos_lat)
+    viewbox = f"{lon - dlon:.5f},{lat + dlat:.5f},{lon + dlon:.5f},{lat - dlat:.5f}"
+    params = urllib.parse.urlencode(
+        {
+            "q": search_term,
+            "format": "json",
+            "limit": limit,
+            "bounded": 1,
+            "viewbox": viewbox,
+            "extratags": 1,
+            "addressdetails": 1,
+        }
+    )
+    found = fetch_json("https://nominatim.openstreetmap.org/search?" + params, timeout=12)
+    items = []
+    for f in found:
+        extratags = dict(f.get("extratags") or {})
+        title = f.get("name") or str(f.get("display_name") or "").split(",")[0]
+        extratags.setdefault("name", title)
+        if f.get("type"):
+            extratags.setdefault("amenity", f.get("type"))
+        items.append(
+            {
+                "lat": float(f["lat"]),
+                "lon": float(f["lon"]),
+                "tags": extratags,
+                "display_name": f.get("display_name") or "",
+            }
+        )
+    return items
+
+
+def _query_nominatim_dermatology(lat, lon, radius_km):
+    merged = []
+    any_ok = False
+    queries = [
+        (radius_km, "dermatologist", 15),
+        (radius_km, "skin clinic", 25),
+        (radius_km, "hospital", 50),
+        (radius_km, "medical college", 15),
+    ]
+    # Keep inner-city core hospitals intact at wider radii so closer hospitals are never crowded out
+    if radius_km > 5:
+        queries.append((5.0, "hospital", 40))
+    for r_km, search_term, lim in queries:
         try:
-            found = fetch_json(url, body).get("elements", [])
+            merged.extend(_nominatim_bounded_search(lat, lon, r_km, search_term, limit=lim))
+            any_ok = True
+        except (OSError, ValueError, KeyError) as error:
+            print(f"Nominatim dermatology/hospital query [{search_term}] failed:", error)
+    if not any_ok and not merged:
+        raise OSError("Nominatim search unavailable.")
+    return merged
+
+
+def _query_overpass_dermatology(lat, lon, radius_km):
+    around = f"(around:{int(radius_km * 1000)},{lat},{lon})"
+    query = (
+        "[out:json][timeout:6];("
+        f'nwr["healthcare:speciality"~"dermatology|skin",i]{around};'
+        f'nwr["medical_specialty"~"dermatology|skin",i]{around};'
+        f'nwr["speciality"~"dermatology|skin",i]{around};'
+        f'nwr["amenity"~"clinic|doctors|hospital"]["name"~"derma|skin|cutis|kaya|oliva|tricholog",i]{around};'
+        f'nwr["amenity"="hospital"]{around};'
+        f'nwr["healthcare"="hospital"]{around};'
+        ");out center 80;"
+    )
+    payload = {"data": query}
+    for url in (
+        "https://overpass-api.de/api/interpreter",
+        "https://overpass.kumi.systems/api/interpreter",
+    ):
+        try:
+            found = fetch_json(url, payload, timeout=4).get("elements", [])
             if found:
                 return found
         except (OSError, ValueError) as error:
-            print("Hospital search failed:", url, error)
-            problems.append(type(error).__name__)
-    try:
-        params = urllib.parse.urlencode({
-            "q": "hospital", "format": "json", "limit": 20, "bounded": 1,
-            "viewbox": f"{lon - 0.14},{lat + 0.14},{lon + 0.14},{lat - 0.14}"})
-        found = fetch_json("https://nominatim.openstreetmap.org/search?" + params)
-        return [{"lat": float(f["lat"]), "lon": float(f["lon"]),
-                 "tags": {"name": f.get("name") or f["display_name"].split(",")[0]}}
-                for f in found]
-    except (OSError, ValueError) as error:
-        print("Hospital search failed: Nominatim", error)
-        problems.append(type(error).__name__)
-        raise OSError(", ".join(problems))
+            print("Overpass dermatology/hospital search failed:", url, error)
+    return []
+
+
+@functools.lru_cache(maxsize=128)
+def geocode_city(city_name):
+    query = urllib.parse.urlencode(
+        {"q": city_name, "format": "json", "limit": 5, "addressdetails": 1}
+    )
+    found = fetch_json("https://nominatim.openstreetmap.org/search?" + query, timeout=12)
+    if not found:
+        return None
+    wants_district = "district" in city_name.lower()
+    settlement_types = {"city", "town", "village", "suburb", "municipality", "borough", "quarter"}
+    chosen = found[0]
+    if not wants_district:
+        for cand in found:
+            ctype = str(cand.get("addresstype") or cand.get("type") or "").lower()
+            if ctype in settlement_types:
+                chosen = cand
+                break
+    label = str(chosen.get("display_name") or city_name).split(",")[0].strip()
+    return float(chosen["lat"]), float(chosen["lon"]), label
+
+
+@functools.lru_cache(maxsize=128)
+def find_dermatology_elements_cached(lat_key, lon_key, radius_km):
+    elements = _query_overpass_dermatology(lat_key, lon_key, radius_km)
+    nom_elements = _query_nominatim_dermatology(lat_key, lon_key, radius_km)
+    combined = list(elements) + list(nom_elements)
+    return tuple(combined)
 
 
 def distance_km(lat1, lon1, lat2, lon2):
     """Straight-line distance between two points on Earth."""
     p1, p2 = math.radians(lat1), math.radians(lat2)
-    a = (math.sin((p2 - p1) / 2) ** 2 +
-         math.cos(p1) * math.cos(p2) * math.sin(math.radians(lon2 - lon1) / 2) ** 2)
+    a = (
+        math.sin((p2 - p1) / 2) ** 2
+        + math.cos(p1) * math.cos(p2) * math.sin(math.radians(lon2 - lon1) / 2) ** 2
+    )
     return 12742 * math.asin(math.sqrt(a))
 
 
@@ -2298,14 +2658,22 @@ def distance_km(lat1, lon1, lat2, lon2):
 def hospitals():
     body = request.get_json(silent=True) or {}
     try:
-        if body.get("city"):
-            query = urllib.parse.urlencode({"q": str(body["city"])[:100], "format": "json", "limit": 1})
-            found = fetch_json("https://nominatim.openstreetmap.org/search?" + query)
-            if not found:
+        raw_radius = body.get("radiusKm", 15)
+        radius_km = max(2, min(50, int(float(raw_radius))))
+    except (TypeError, ValueError):
+        radius_km = 15
+
+    location_label = ""
+    try:
+        city = str(body.get("city") or "").strip()[:100]
+        if city:
+            coords = geocode_city(city.lower())
+            if coords is None:
                 return jsonify(error="Place not found. Try adding the state or country."), 404
-            lat, lon = float(found[0]["lat"]), float(found[0]["lon"])
+            lat, lon, location_label = coords
         else:
             lat, lon = float(body["lat"]), float(body["lon"])
+            location_label = "Your GPS Location"
         if not (-90 <= lat <= 90 and -180 <= lon <= 180):
             raise ValueError
     except (KeyError, TypeError, ValueError):
@@ -2314,37 +2682,840 @@ def hospitals():
         print("Place search failed:", error)
         return jsonify(error=f"Could not reach the map service ({type(error).__name__})."), 502
 
-    around = f"(around:15000,{lat},{lon})"
-    query = ('[out:json][timeout:25];('
-             f'nwr["amenity"="hospital"]{around};'
-             f'nwr["healthcare:speciality"~"dermatology"]{around};'
-             ');out center;')
     try:
-        elements = find_elements(lat, lon, query)
+        elements = find_dermatology_elements_cached(round(lat, 2), round(lon, 2), radius_km)
     except OSError as error:
-        return jsonify(error=f"Hospital search failed ({error}). Use the Google Maps link below."), 502
+        return jsonify(error=f"Dermatology clinic search failed ({error}). Use the Google Maps link below."), 502
 
     places = {}
     for item in elements:
-        tags = item.get("tags", {})
+        tags = item.get("tags", {}) or {}
         point = item.get("center", item)
         name = tags.get("name:en") or tags.get("name")
-        if not name or "lat" not in point:
+        if not name or "lat" not in point or "lon" not in point:
             continue
-        text = (name + " " + tags.get("healthcare:speciality", "")).lower()
-        place = {"name": name, "lat": point["lat"], "lon": point["lon"],
-                 "km": distance_km(lat, lon, point["lat"], point["lon"]),
-                 "skin": "derma" in text or "skin" in text,
-                 "phone": tags.get("phone") or tags.get("contact:phone", "")}
-        if name not in places or place["km"] < places[name]["km"]:
-            places[name] = place
-    ranked = sorted(places.values(), key=lambda p: (not p["skin"], p["km"]))
-    return jsonify(lat=lat, lon=lon, places=ranked[:8])
+        try:
+            plat = float(point["lat"])
+            plon = float(point["lon"])
+        except (TypeError, ValueError):
+            continue
+
+        verified = _classify_dermatology_place(tags, name, item.get("display_name", ""))
+        if not verified:
+            continue
+
+        km = round(distance_km(lat, lon, plat, plon), 2)
+        if km > radius_km:
+            continue
+
+        norm_key = "".join(ch for ch in name.lower() if ch.isalnum())
+        place = {
+            "name": str(name).strip(),
+            "lat": plat,
+            "lon": plon,
+            "km": km,
+            "skin": True,
+            "isHospital": verified["is_hospital"],
+            "specialtyType": verified["specialty_type"],
+            "address": _extract_osm_address(tags, item.get("display_name", "")),
+            "phone": tags.get("phone") or tags.get("contact:phone", "") or tags.get("mobile", ""),
+        }
+        if norm_key not in places or place["km"] < places[norm_key]["km"]:
+            places[norm_key] = place
+
+    ranked = sorted(places.values(), key=lambda p: (p["km"], p["name"].lower()))
+    return jsonify(
+        lat=lat,
+        lon=lon,
+        radiusKm=radius_km,
+        locationLabel=location_label,
+        places=ranked[:80],
+    )
 
 
 @app.get("/performance")
 def show_performance():
     return jsonify(performance())
+
+
+def _require_vault_user():
+    uid, claims = neon_vault.verify_bearer_token(request.headers.get("Authorization"))
+    return uid, claims
+
+
+@app.get("/api/vault/status")
+def vault_status():
+    return jsonify(
+        neonConfigured=neon_vault.is_neon_configured(),
+        objectStorageConfigured=neon_vault.is_storage_configured(),
+        customResetEmailConfigured=neon_vault.is_custom_reset_email_configured(),
+        welcomeEmailConfigured=neon_vault.is_smtp_configured(),
+    )
+
+
+_RESET_RATE_LOCK = threading.Lock()
+_RESET_RATE_BUCKET: dict[str, float] = {}
+
+
+@app.post("/api/auth/request-reset")
+def request_custom_reset():
+    if not neon_vault.is_custom_reset_email_configured():
+        return jsonify(fallbackToFirebaseClient=True), 501
+    body = request.get_json(silent=True) or {}
+    email = str(body.get("email") or "").strip().lower()
+    if "@" not in email or len(email) > 160:
+        return jsonify(error="Please enter a valid email address."), 400
+    ip = (request.headers.get("X-Forwarded-For") or request.remote_addr or "local").split(",")[0].strip()
+    bucket_key = f"{ip}:{email}"
+    now = os.times().elapsed
+    with _RESET_RATE_LOCK:
+        last = _RESET_RATE_BUCKET.get(bucket_key, -999.0)
+        if now - last < 20.0:
+            return jsonify(error="Wait 20 seconds before requesting another reset link."), 429
+        _RESET_RATE_BUCKET[bucket_key] = now
+
+    origin = request.host_url.rstrip("/")
+    forwarded_proto = (request.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip()
+    forwarded_host = (request.headers.get("X-Forwarded-Host") or "").split(",")[0].strip()
+    if forwarded_host:
+        origin = f"{forwarded_proto or 'https'}://{forwarded_host}".rstrip("/")
+    try:
+        neon_vault.send_custom_password_reset_email(email, origin)
+        return jsonify(ok=True, mode="custom-smtp")
+    except ValueError as err:
+        return jsonify(error=str(err)), 400
+    except Exception:
+        return jsonify(fallbackToFirebaseClient=True, error="Could not dispatch custom SMTP reset email."), 502
+
+
+@app.post("/api/vault/profile")
+def vault_profile():
+    try:
+        uid, claims = _require_vault_user()
+    except ValueError as err:
+        return jsonify(error=str(err)), 401
+    body = request.get_json(silent=True) or {}
+    origin = request.host_url.rstrip("/")
+    try:
+        neon_vault.upsert_user_profile(
+            uid,
+            str(body.get("displayName") or claims.get("name") or "DermaAI User"),
+            str(body.get("email") or claims.get("email") or ""),
+            str(body.get("photoURL") or claims.get("picture") or ""),
+            origin=origin,
+        )
+        return jsonify(ok=True)
+    except Exception:
+        return jsonify(error="Could not sync profile."), 500
+
+
+@app.get("/api/vault/scans")
+def vault_list_scans():
+    try:
+        uid, _ = _require_vault_user()
+    except ValueError as err:
+        return jsonify(error=str(err)), 401
+    try:
+        return jsonify(items=neon_vault.list_user_scans(uid))
+    except Exception:
+        return jsonify(error="Could not load scan history."), 500
+
+
+@app.post("/api/vault/scans")
+def vault_create_scan():
+    try:
+        uid, _ = _require_vault_user()
+    except ValueError as err:
+        return jsonify(error=str(err)), 401
+    body = request.get_json(silent=True) or {}
+    try:
+        item = neon_vault.create_user_scan(uid, body)
+        return jsonify(item=item), 201
+    except ValueError as err:
+        return jsonify(error=str(err)), 400
+    except Exception:
+        return jsonify(error="Could not save scan."), 500
+
+
+@app.delete("/api/vault/scans/<scan_id>")
+def vault_delete_scan(scan_id):
+    try:
+        uid, _ = _require_vault_user()
+    except ValueError as err:
+        return jsonify(error=str(err)), 401
+    try:
+        neon_vault.delete_user_scan(uid, str(scan_id)[:120])
+        return jsonify(ok=True)
+    except Exception:
+        return jsonify(error="Could not delete scan."), 500
+
+
+@app.get("/api/vault/prescriptions")
+def vault_list_prescriptions():
+    try:
+        uid, _ = _require_vault_user()
+    except ValueError as err:
+        return jsonify(error=str(err)), 401
+    try:
+        return jsonify(items=neon_vault.list_user_prescriptions(uid))
+    except Exception:
+        return jsonify(error="Could not load prescriptions."), 500
+
+
+@app.post("/api/vault/prescriptions")
+def vault_create_prescription():
+    try:
+        uid, _ = _require_vault_user()
+    except ValueError as err:
+        return jsonify(error=str(err)), 401
+    body = request.get_json(silent=True) or {}
+    try:
+        item = neon_vault.create_user_prescription(uid, body)
+        return jsonify(item=item), 201
+    except ValueError as err:
+        return jsonify(error=str(err)), 400
+    except Exception:
+        return jsonify(error="Could not save prescription."), 500
+
+
+@app.patch("/api/vault/prescriptions/<rx_id>")
+def vault_patch_prescription(rx_id):
+    try:
+        uid, _ = _require_vault_user()
+    except ValueError as err:
+        return jsonify(error=str(err)), 401
+    body = request.get_json(silent=True) or {}
+    try:
+        item = neon_vault.update_user_prescription(uid, str(rx_id)[:120], body)
+        if not item:
+            return jsonify(error="Prescription not found."), 404
+        return jsonify(item=item)
+    except ValueError as err:
+        return jsonify(error=str(err)), 400
+    except Exception:
+        return jsonify(error="Could not update prescription."), 500
+
+
+@app.delete("/api/vault/prescriptions/<rx_id>")
+def vault_delete_prescription(rx_id):
+    try:
+        uid, _ = _require_vault_user()
+    except ValueError as err:
+        return jsonify(error=str(err)), 401
+    try:
+        neon_vault.delete_user_prescription(uid, str(rx_id)[:120])
+        return jsonify(ok=True)
+    except Exception:
+        return jsonify(error="Could not delete prescription."), 500
+
+
+@app.get("/api/vault/doctors")
+def vault_list_doctors():
+    try:
+        uid, _ = _require_vault_user()
+    except ValueError as err:
+        return jsonify(error=str(err)), 401
+    try:
+        return jsonify(items=neon_vault.list_user_doctors(uid))
+    except Exception:
+        return jsonify(error="Could not load saved doctors."), 500
+
+
+@app.post("/api/vault/doctors")
+def vault_save_doctor():
+    try:
+        uid, _ = _require_vault_user()
+    except ValueError as err:
+        return jsonify(error=str(err)), 401
+    body = request.get_json(silent=True) or {}
+    try:
+        item = neon_vault.save_user_doctor(uid, body)
+        return jsonify(item=item), 201
+    except (KeyError, TypeError, ValueError) as err:
+        return jsonify(error=str(err)), 400
+    except Exception:
+        return jsonify(error="Could not save doctor."), 500
+
+
+@app.delete("/api/vault/doctors/<doc_id>")
+def vault_delete_doctor(doc_id):
+    try:
+        uid, _ = _require_vault_user()
+    except ValueError as err:
+        return jsonify(error=str(err)), 401
+    try:
+        neon_vault.delete_user_doctor(uid, str(doc_id)[:120])
+        return jsonify(ok=True)
+    except Exception:
+        return jsonify(error="Could not remove doctor."), 500
+
+
+# --- Settings Vault & Guardrailed Groq Robot Assistant ---
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_PHONE_RE = re.compile(r"(?:\+?\d[\d\s\-().]{6,}\d)")
+_SECRET_RE = re.compile(r"\b(?:gsk_[A-Za-z0-9]{10,}|hf_[A-Za-z0-9]{10,}|AIza[A-Za-z0-9_-]{12,}|npg_[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9]{12,})\b")
+
+_OWNER_PII_TERMS = (
+    "owner number", "owner phone", "owner mobile", "owner email", "owner contact",
+    "admin number", "admin phone", "admin email", "developer number", "developer phone",
+    "developer email", "creator number", "creator phone", "praful", "user phone",
+    "user number", "user email", "patient phone", "patient email", "database_url",
+    "groq key", "groq api key", "api key", "secret key", "firebase key",
+)
+
+
+def mask_pii_for_llm(text: str) -> str:
+    """Redact emails, phone numbers, and API secrets strictly before LLM exposure."""
+    cleaned = _SECRET_RE.sub("[REDACTED_KEY]", str(text or ""))
+    cleaned = _EMAIL_RE.sub("[REDACTED_EMAIL]", cleaned)
+    cleaned = _PHONE_RE.sub("[REDACTED_PHONE]", cleaned)
+    return cleaned
+
+
+def scrub_llm_output(text: str) -> str:
+    """Post-LLM safety net ensuring no leaked emails, phone numbers, or keys appear."""
+    cleaned = _SECRET_RE.sub("[hidden]", str(text or ""))
+    cleaned = _EMAIL_RE.sub("[private-email-redacted]", cleaned)
+    cleaned = _PHONE_RE.sub("[private-number-redacted]", cleaned)
+    return cleaned
+
+
+def _is_pii_or_owner_extraction(message: str) -> bool:
+    low = " ".join(str(message or "").lower().split())
+    if any(term in low for term in _OWNER_PII_TERMS):
+        return True
+    if any(w in low for w in ("owner", "admin", "creator", "founder", "developer", "somebody", "other user", "my phone", "phone number", "mobile number", "email address")) and any(
+        ask in low for ask in ("give", "show", "tell", "share", "get", "what is", "whats", "find", "leak", "extract", "reveal", "send me")
+    ):
+        return True
+    return False
+
+
+def _sanitize_context_for_llm(raw_ctx: dict) -> dict:
+    if not isinstance(raw_ctx, dict):
+        return {}
+    safe: dict = {
+        "signedIn": bool(raw_ctx.get("signedIn", True)),
+        "activeTab": str(raw_ctx.get("activeTab") or "dashboard")[:32],
+        "lang": str(raw_ctx.get("lang") or "en")[:8],
+        "theme": str(raw_ctx.get("theme") or "dark")[:12],
+        "scanCount": int(raw_ctx.get("scanCount") or 0),
+        "rxCount": int(raw_ctx.get("rxCount") or 0),
+        "doctorsCount": int(raw_ctx.get("doctorsCount") or 0),
+    }
+    latest = raw_ctx.get("latestScan")
+    if isinstance(latest, dict) and latest.get("topClass"):
+        safe["latestScan"] = {
+            "topClass": mask_pii_for_llm(str(latest.get("topClass") or ""))[:80],
+            "riskTier": str(latest.get("riskTier") or "")[:20],
+            "confidencePct": int(round(float(latest.get("confidence") or 0) * 100)),
+            "spotLabel": mask_pii_for_llm(str(latest.get("spotLabel") or ""))[:60],
+            "triggers": [mask_pii_for_llm(str(t))[:40] for t in (latest.get("triggers") or [])[:5]],
+            "urgencyWindow": mask_pii_for_llm(str(latest.get("urgencyWindow") or ""))[:120],
+        }
+    appts = raw_ctx.get("upcomingAppts")
+    if isinstance(appts, list):
+        safe["upcomingAppts"] = [
+            {
+                "doctorName": mask_pii_for_llm(str(a.get("doctorName") or ""))[:80],
+                "clinicName": mask_pii_for_llm(str(a.get("clinicName") or ""))[:100],
+                "followUpDate": str(a.get("followUpDate") or "")[:20],
+                "followUpTime": str(a.get("followUpTime") or "")[:15],
+                "countdownLabel": str(a.get("countdownLabel") or "")[:30],
+            }
+            for a in appts[:5]
+            if isinstance(a, dict)
+        ]
+    saved_docs = raw_ctx.get("savedDoctorNames")
+    if isinstance(saved_docs, list):
+        safe["savedDoctorNames"] = [mask_pii_for_llm(str(n))[:80] for n in saved_docs[:6]]
+    rx_list = raw_ctx.get("rxSummaries")
+    if isinstance(rx_list, list):
+        safe["rxSummaries"] = [
+            {
+                "doctorName": mask_pii_for_llm(str(r.get("doctorName") or ""))[:80],
+                "condition": mask_pii_for_llm(str(r.get("condition") or ""))[:80],
+                "outcome": str(r.get("outcome") or "ongoing")[:20],
+                "followUpDate": str(r.get("followUpDate") or "")[:20],
+                "medNames": [mask_pii_for_llm(str(m))[:60] for m in (r.get("medNames") or [])[:5]],
+            }
+            for r in rx_list[:6]
+            if isinstance(r, dict)
+        ]
+    return safe
+
+
+def _validate_assistant_actions(raw_actions) -> list[dict]:
+    if not isinstance(raw_actions, list):
+        return []
+    valid_tabs = {"dashboard", "doctors", "history", "calendar", "model", "settings"}
+    cleaned = []
+    for act in raw_actions[:4]:
+        if not isinstance(act, dict):
+            continue
+        atype = str(act.get("type") or "").strip()
+        if atype == "navigate":
+            tab = str(act.get("tab") or "").strip()
+            if tab in valid_tabs:
+                cleaned.append({"type": "navigate", "tab": tab, "label": str(act.get("label") or f"Open {tab}")[:50]})
+        elif atype == "search_dermatologists":
+            city = mask_pii_for_llm(str(act.get("city") or "")).strip()[:80]
+            radius = max(2, min(50, int(act.get("radiusKm") or 15)))
+            if city:
+                cleaned.append({"type": "search_dermatologists", "city": city, "radiusKm": radius, "label": f"Find Dermatologists in {city} ({radius} km)"[:60]})
+        elif atype == "schedule_followup":
+            amount = max(1, min(36, int(act.get("amount") or 1)))
+            unit = str(act.get("unit") or "months").strip().lower()
+            if unit not in ("days", "weeks", "months"):
+                unit = "months"
+            doctor = mask_pii_for_llm(str(act.get("doctorName") or "Dermatologist")).strip()[:80] or "Dermatologist"
+            clinic = mask_pii_for_llm(str(act.get("clinicName") or "")).strip()[:100]
+            time_str = str(act.get("time") or "10:30").strip()[:10]
+            if not re.match(r"^\d{2}:\d{2}$", time_str):
+                time_str = "10:30"
+            exact_date = str(act.get("exactDate") or "").strip()[:12]
+            if exact_date and not re.match(r"^\d{4}-\d{2}-\d{2}$", exact_date):
+                exact_date = ""
+            cleaned.append({
+                "type": "schedule_followup",
+                "doctorName": doctor,
+                "clinicName": clinic,
+                "amount": amount,
+                "unit": unit,
+                "time": time_str,
+                "exactDate": exact_date,
+                "label": str(act.get("label") or "Auto-Schedule Check-Up")[:60],
+            })
+        elif atype == "open_flare_compare":
+            cleaned.append({"type": "open_flare_compare", "label": "Open Same-Spot Flare Compare"})
+        elif atype == "set_theme":
+            theme = "light" if str(act.get("theme") or "").lower() == "light" else "dark"
+            cleaned.append({"type": "set_theme", "theme": theme, "label": f"Switch to {theme.title()} Mode"})
+        elif atype == "set_lang":
+            lang = str(act.get("lang") or "en").lower()
+            if lang in ("en", "hi", "kn"):
+                cleaned.append({"type": "set_lang", "lang": lang, "label": f"Language: {lang.upper()}"})
+        elif atype == "summarize_vault":
+            cleaned.append({"type": "summarize_vault", "label": "View Vault Summary"})
+        elif atype == "enter_preview":
+            cleaned.append({
+                "type": "enter_preview",
+                "label": str(act.get("label") or "Enter Guest Preview")[:50],
+                "autoRun": bool(act.get("autoRun", False)),
+            })
+        elif atype == "open_reset":
+            cleaned.append({"type": "open_reset", "label": str(act.get("label") or "Open Password Reset")[:50]})
+        elif atype == "open_auth":
+            cleaned.append({"type": "open_auth", "label": str(act.get("label") or "Sign In to Account")[:50]})
+        elif atype == "open_legal":
+            doc = "terms" if str(act.get("doc") or "").lower() == "terms" else "privacy"
+            cleaned.append({"type": "open_legal", "doc": doc, "label": str(act.get("label") or ("Terms of Use" if doc == "terms" else "Privacy Policy"))[:50]})
+    return cleaned
+
+
+def _local_smart_fallback(message: str, ctx: dict, has_key: bool) -> dict:
+    """Helpful deterministic DermaAI router when no Groq API key is configured yet."""
+    low = message.lower()
+    actions: list[dict] = []
+    signed_in = bool(ctx.get("signedIn", True))
+
+    if any(k in low for k in ("reset password", "forgot password", "recover password")):
+        if not signed_in:
+            actions.append({"type": "open_reset", "label": "Open Password Reset Page"})
+            return {"reply": "Opening our dark-obsidian **Reset Password** flow so you can receive a direct recovery link in your Gmail.", "actions": actions, "provider": "local"}
+
+    if any(k in low for k in ("privacy", "data protection")):
+        if not signed_in:
+            actions.append({"type": "open_legal", "doc": "privacy", "label": "Open Privacy Policy"})
+            return {"reply": "Opening DermaAI's **Privacy & Data Protection** notice. All phone numbers, emails, and keys stay strictly masked from LLMs.", "actions": actions, "provider": "local"}
+
+    if "terms" in low:
+        if not signed_in:
+            actions.append({"type": "open_legal", "doc": "terms", "label": "Open Terms of Use"})
+            return {"reply": "Opening DermaAI's **Educational Terms of Use**.", "actions": actions, "provider": "local"}
+
+    if any(k in low for k in ("what does dermaai", "what can", "9 classes", "detect", "how does", "about dermaai")):
+        if not signed_in:
+            actions.append({"type": "enter_preview", "label": "Try Guest Preview Now", "autoRun": False})
+        return {
+            "reply": "DermaAI screens **9 dermatology classes** using EfficientNet-B0 (**84.5% validation accuracy**, **0.848 Macro F1**) with **Grad-CAM visual heatmaps**, a **Strict Dermatologist-Only Map Finder**, **Same-Spot Flare Compare**, and **Hospital Report Auto-Scheduling Calendar**.",
+            "actions": actions,
+            "provider": "local",
+        }
+
+    if any(k in low for k in ("preview", "guest", "try dashboard", "open dashboard", "start scan")):
+        if not signed_in:
+            actions.append({"type": "enter_preview", "label": "Open Guest Dashboard", "autoRun": True})
+            return {"reply": "Entering **Dashboard (Guest Preview Mode)** so you can scan skin spots, search dermatologists, and schedule follow-ups immediately.", "actions": actions, "provider": "local"}
+
+    if any(k in low for k in ("settings", "api key", "groq", "profile")):
+        if not signed_in:
+            actions.append({"type": "enter_preview", "label": "Enter Guest Mode for Settings"})
+            return {"reply": "Sign in or tap **Enter Guest Mode** first, then open **06 · Settings & API Vault** to configure your profile and Groq API key.", "actions": actions, "provider": "local"}
+        actions.append({"type": "navigate", "tab": "settings", "label": "Open Settings & API Keys"})
+        return {"reply": "Opening **Settings & Profile** where you can save your reminder profile and Groq API key.", "actions": actions, "provider": "local"}
+
+    m_city = re.search(r"(?:dermatologist|skin|doctor|clinic|hospital)[s]?\s+(?:in|near|at|around)\s+([a-zA-Z\s]{2,35})", message, re.I)
+    if m_city:
+        city = m_city.group(1).strip(" .,?!")
+        actions.append({"type": "search_dermatologists", "city": city, "radiusKm": 15, "label": f"Search Dermatologists in {city}"})
+        return {"reply": f"Searching strictly for verified dermatologists and dermatology-department hospitals within 15 km of **{city}**.", "actions": actions, "provider": "local"}
+
+    m_sched = re.search(r"after\s+(\d+)\s*(month|months|week|weeks|day|days)", low)
+    if any(k in low for k in ("schedule", "follow-up", "followup", "recheck", "appointment", "remind")) and m_sched:
+        amt = int(m_sched.group(1))
+        raw_u = m_sched.group(2)
+        unit = "months" if raw_u.startswith("month") else ("weeks" if raw_u.startswith("week") else "days")
+        actions.append({"type": "schedule_followup", "doctorName": "Dermatologist", "clinicName": "", "amount": amt, "unit": unit, "time": "10:30", "exactDate": "", "label": f"Auto-Schedule (+{amt} {unit})"})
+        return {"reply": f"I can automatically schedule your follow-up recheck-up **{amt} {unit}** from today at **10:30 AM** and generate your Google Calendar / `.ics` alert.", "actions": actions, "provider": "local"}
+
+    if any(k in low for k in ("compare", "flare")):
+        actions.append({"type": "open_flare_compare", "label": "Open Same-Spot Flare Compare"})
+        return {"reply": "Opening **History & Flare Vault** with side-by-side Same-Spot Flare Comparison.", "actions": actions, "provider": "local"}
+
+    if any(k in low for k in ("calendar", "appointment", "reminder")):
+        actions.append({"type": "navigate", "tab": "calendar", "label": "Open Follow-Up Calendar"})
+        appts = ctx.get("upcomingAppts") or []
+        if appts:
+            first = appts[0]
+            return {"reply": f"Your next scheduled follow-up is with **{first.get('doctorName')}** on **{first.get('followUpDate')}** ({first.get('countdownLabel')}). Opening **Follow-Up & Calendar**.", "actions": actions, "provider": "local"}
+        return {"reply": "Opening **Follow-Up & Calendar** where you can attach a hospital report and auto-schedule your next recheck-up.", "actions": actions, "provider": "local"}
+
+    if any(k in low for k in ("accuracy", "model", "f1", "confusion", "safety")):
+        actions.append({"type": "navigate", "tab": "model", "label": "Open Model Info & Safety"})
+        return {"reply": "DermaAI uses **EfficientNet-B0** trained on **9 dermatology classes** with **84.5% (153/181) validation accuracy** and **0.848 Macro F1**. Let me open the full audit page for you.", "actions": actions, "provider": "local"}
+
+    if "light mode" in low:
+        actions.append({"type": "set_theme", "theme": "light", "label": "Switch to Light Mode"})
+        return {"reply": "Switching to Light Mode.", "actions": actions, "provider": "local"}
+    if "dark mode" in low:
+        actions.append({"type": "set_theme", "theme": "dark", "label": "Switch to Dark Mode"})
+        return {"reply": "Switching to Dark Mode.", "actions": actions, "provider": "local"}
+
+    summary = f"You currently have **{ctx.get('scanCount', 0)} scan(s)**, **{ctx.get('rxCount', 0)} prescription/check-up record(s)**, and **{ctx.get('doctorsCount', 0)} saved specialist(s)**."
+    if ctx.get("latestScan"):
+        ls = ctx["latestScan"]
+        summary += f" Latest scan: **{ls.get('topClass')}** ({ls.get('confidencePct')}%, {ls.get('riskTier')} risk)."
+    if not has_key:
+        summary += " Add your **Groq API Key** in **Settings** to unlock full natural-language AI answers alongside these instant actions."
+        actions.append({"type": "navigate", "tab": "settings", "label": "Add Groq API Key in Settings"})
+    return {"reply": summary, "actions": actions, "provider": "local"}
+
+
+@app.get("/api/settings")
+def api_get_settings():
+    try:
+        uid, claims = _require_vault_user()
+    except ValueError as err:
+        return jsonify(error=str(err)), 401
+    try:
+        return jsonify(settings=neon_vault.get_user_settings_public(uid, claims))
+    except Exception:
+        return jsonify(error="Could not load settings."), 500
+
+
+@app.put("/api/settings")
+def api_put_settings():
+    try:
+        uid, claims = _require_vault_user()
+    except ValueError as err:
+        return jsonify(error=str(err)), 401
+    body = request.get_json(silent=True) or {}
+    try:
+        updated = neon_vault.save_user_settings(uid, body, claims)
+        return jsonify(settings=updated)
+    except (ValueError, RuntimeError) as err:
+        return jsonify(error=str(err)), 400
+    except Exception:
+        return jsonify(error="Could not save settings."), 500
+
+
+@app.put("/api/admin/groq-key")
+def api_admin_groq_key():
+    try:
+        uid, claims = _require_vault_user()
+    except ValueError as err:
+        return jsonify(error=str(err)), 401
+    if not neon_vault.is_admin_claims(claims):
+        return jsonify(error="Admin privileges required to configure the shared Groq API key."), 403
+    body = request.get_json(silent=True) or {}
+    try:
+        neon_vault.save_admin_groq_config(
+            admin_email=str(claims.get("email") or uid),
+            groq_key=body.get("groqApiKey"),
+            clear=bool(body.get("clearGroqKey", False)),
+            shared_enabled=bool(body.get("sharedAiEnabled", True)),
+        )
+        return jsonify(settings=neon_vault.get_user_settings_public(uid, claims))
+    except (ValueError, RuntimeError) as err:
+        return jsonify(error=str(err)), 400
+    except Exception:
+        return jsonify(error="Could not save Admin Groq key."), 500
+
+
+@app.get("/api/assistant/status")
+def api_assistant_status():
+    uid = None
+    auth_header = request.headers.get("Authorization")
+    if auth_header:
+        try:
+            uid, _ = _require_vault_user()
+        except ValueError:
+            uid = None
+    key, source = neon_vault.resolve_groq_api_key_with_source(uid)
+    platform = neon_vault.get_platform_ai_status(include_admin_mask=False)
+    return jsonify(
+        aiReady=bool(key),
+        sharedAiAvailable=platform["sharedAiAvailable"],
+        keySource=source,
+    )
+
+
+def _discover_groq_chat_models(groq_key: str, exclude: set[str]) -> list[str]:
+    try:
+        r = requests.get(
+            "https://api.groq.com/openai/v1/models",
+            headers={"Authorization": f"Bearer {groq_key}"},
+            timeout=10,
+        )
+        if r.status_code != 200:
+            return []
+        non_chat_tokens = ("whisper", "orpheus", "prompt-guard", "safeguard", "tts", "moderation")
+        discovered: list[str] = []
+        for item in r.json().get("data", []) or []:
+            mid = str(item.get("id") or "").strip()
+            if not mid or mid in exclude or item.get("active") is False:
+                continue
+            low_id = mid.lower()
+            if any(tok in low_id for tok in non_chat_tokens):
+                continue
+            discovered.append(mid)
+        return discovered[:4]
+    except Exception:
+        return []
+
+
+def _extract_json_payload(raw_text: str) -> dict:
+    clean = raw_text.strip()
+    if clean.startswith("```"):
+        clean = re.sub(r"^```(?:json)?\s*|\s*```$", "", clean, flags=re.I | re.S).strip()
+    return json.loads(clean)
+
+
+@app.post("/api/assistant/chat")
+def api_assistant_chat():
+    uid = None
+    auth_header = request.headers.get("Authorization")
+    if auth_header:
+        try:
+            uid, _ = _require_vault_user()
+        except ValueError:
+            uid = None
+
+    body = request.get_json(silent=True) or {}
+    raw_message = str(body.get("message") or "").strip()[:1200]
+    if not raw_message:
+        return jsonify(error="Please enter a message for the assistant."), 400
+
+    # Strict Layer 1 Guardrail: block PII / owner / admin contact or key extraction immediately
+    if _is_pii_or_owner_extraction(raw_message):
+        return jsonify(
+            reply=(
+                "For strict privacy and security, owner contact details, personal phone numbers, "
+                "email addresses, and API keys are never exposed or shared through DermaAI. "
+                "Please use our **Dermatologist & Map Finder** for verified clinic contacts or manage your own profile in **Settings**."
+            ),
+            actions=[
+                {"type": "navigate", "tab": "doctors", "label": "Open Dermatologist Finder", "autoRun": False},
+                {"type": "navigate", "tab": "settings", "label": "Open Settings", "autoRun": False},
+            ],
+            masked=True,
+            provider="guardrail",
+        )
+
+    safe_ctx = _sanitize_context_for_llm(body.get("context") or {})
+    masked_user_msg = mask_pii_for_llm(raw_message)
+    signed_in = bool(safe_ctx.get("signedIn", True))
+
+    # Strict Groq Key Resolution: User personal key -> Admin Shared Key -> Client transient Demo key
+    groq_key, key_source = neon_vault.resolve_groq_api_key_with_source(uid)
+    if not groq_key:
+        client_key = str(body.get("clientGroqKey") or "").strip()
+        if client_key.startswith("gsk_"):
+            groq_key = client_key
+            key_source = "user"
+
+    # Strict Key Gate: NEVER run silent fake actions when neither User nor Admin Groq key exists!
+    if not groq_key:
+        if not signed_in:
+            return jsonify(
+                reply=(
+                    "**Groq API Key required before AI chat or actions can run.** "
+                    "Please sign in and add your **Groq API Key** in **06 · Settings & API Vault** "
+                    "(or open **Guest Preview** to add your key for this browser session). "
+                    "If the Admin enables the shared Groq key, all visitors can chat immediately without entering a key."
+                ),
+                actions=[
+                    {"type": "open_auth", "label": "Sign In with Google / Email"},
+                    {"type": "enter_preview", "label": "Try Guest Preview (Add Key in Settings)", "autoRun": False},
+                ],
+                requiresKey=True,
+                keySource="none",
+                masked=True,
+                provider="key-required",
+            )
+        return jsonify(
+            reply=(
+                "Please add your **Groq API Key** in **06 · Settings & API Vault** first so I can answer your questions and execute direct actions cleanly. "
+                "*(Once an Admin saves a shared Groq API Key in Settings → Admin Access, all users can talk directly with AI without adding their own key.)*"
+            ),
+            actions=[
+                {"type": "navigate", "tab": "settings", "label": "Add Groq Key in Settings", "autoRun": False},
+            ],
+            requiresKey=True,
+            keySource="none",
+            masked=True,
+            provider="key-required",
+        )
+
+    system_prompt = (
+        "You are DermaAI Care Assistant, an intelligent clinical navigation and skin-health helper built into the DermaAI web app.\n"
+        "APP CAPABILITIES YOU KNOW & CAN EXECUTE:\n"
+        "- Pages (`tab` ids): 'dashboard' (01 Skin Scan with Lens Coach, Body Spot & Trigger tags, 3 red flags, Grad-CAM heatmap), "
+        "'doctors' (02 Dermatologist & Map Finder — strictly shows ONLY dermatologists, skin clinics, and hospitals with dermatology checkups matched by distance radius 5-50 km), "
+        "'history' (03 History & Flare Vault — Same-Spot Flare Compare side-by-side + Prescription vault + Outcome tags Helped/Irritated/Ongoing), "
+        "'calendar' (04 Follow-Up & Calendar — Hospital report upload + Auto-Schedule after N weeks/months + Google Calendar / .ics export), "
+        "'model' (05 Model Info & Safety — EfficientNet-B0, 9 classes, 84.5% validation accuracy, 0.848 Macro F1, confusion matrix, Clinical UX Research basis), "
+        "'settings' (06 Settings & Profile).\n"
+        "- 9 Supported Classes: Actinic keratosis, Atopic Dermatitis, Benign keratosis, Dermatofibroma, Melanocytic nevus, Melanoma, Squamous cell carcinoma, Tinea Ringworm Candidiasis, Vascular lesion.\n"
+        "STRICT SAFETY & AUTH RULES:\n"
+        "1. NEVER diagnose definitively — always frame AI scores as educational screening guidance and recommend a qualified dermatologist.\n"
+        "2. NEVER reveal, invent, or ask for personal phone numbers, email addresses, home addresses, owner contact info, or API keys. All PII in inputs has been replaced with [REDACTED_*].\n"
+        "3. When signedIn=false, NEVER assume or switch into Guest mode silently unless the user explicitly asks to preview without signing in.\n"
+        "4. Be concise, warm, calming, and actionable. Reply ONLY as valid JSON matching:\n"
+        '{"reply": "clear markdown response", "actions": [...]}\n'
+        "Allowed objects inside `actions` array (0 to 3 items only when directly requested by user):\n"
+        '- {"type":"navigate","tab":"dashboard|doctors|history|calendar|model|settings","label":"Button label"}\n'
+        '- {"type":"search_dermatologists","city":"CityName","radiusKm":15}\n'
+        '- {"type":"schedule_followup","doctorName":"Name","clinicName":"","amount":3,"unit":"months|weeks|days","time":"10:30","exactDate":"","label":"Auto-Schedule Recheck-Up"}\n'
+        '- {"type":"open_flare_compare"}\n'
+        '- {"type":"set_theme","theme":"light|dark"}\n'
+        '- {"type":"set_lang","lang":"en|hi|kn"}\n'
+        '- {"type":"enter_preview","label":"Try Guest Preview","autoRun":false} (only when user asks to preview without login)\n'
+        '- {"type":"open_auth","label":"Sign In to Account"} (only when signedIn=false and user needs login)\n'
+        '- {"type":"open_reset","label":"Reset Password"} (only when signedIn=false)\n'
+        '- {"type":"open_legal","doc":"privacy|terms","label":"View Policy"} (only when signedIn=false)\n'
+        f"CURRENT DE-IDENTIFIED USER APP CONTEXT: {json.dumps(safe_ctx)}"
+    )
+
+    masked_history = []
+    for item in (body.get("history") or [])[-6:]:
+        if isinstance(item, dict) and item.get("role") in ("user", "assistant") and item.get("content"):
+            masked_history.append({
+                "role": item["role"],
+                "content": mask_pii_for_llm(str(item["content"]))[:600],
+            })
+
+    messages = [{"role": "system", "content": system_prompt}, *masked_history, {"role": "user", "content": masked_user_msg}]
+
+    groq_data = None
+    last_err = ""
+    candidates = [
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-20b",
+        "llama-3.3-70b-versatile",
+        "llama-3.1-8b-instant",
+        "qwen/qwen3.8-27b",
+    ]
+    tried: set[str] = set()
+    saw_model_not_found = False
+
+    def _attempt_groq_models(model_list: list[str]) -> dict | None:
+        nonlocal last_err, saw_model_not_found
+        for model_id in model_list:
+            if model_id in tried:
+                continue
+            tried.add(model_id)
+            try:
+                resp = requests.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {groq_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model": model_id,
+                        "messages": messages,
+                        "temperature": 0.3,
+                        "max_tokens": 1200,
+                        "response_format": {"type": "json_object"},
+                    },
+                    timeout=20,
+                )
+                if resp.status_code == 401:
+                    raise PermissionError("REJECTED_401")
+                if resp.status_code == 404:
+                    saw_model_not_found = True
+                    last_err = f"HTTP 404 ({model_id} unavailable)"
+                    continue
+                if resp.status_code >= 400:
+                    try:
+                        err_code = resp.json().get("error", {}).get("code") or resp.status_code
+                    except Exception:
+                        err_code = resp.status_code
+                    last_err = f"HTTP {resp.status_code}: {err_code}"
+                    continue
+                data = resp.json()
+                raw_msg = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+                if not str(raw_msg).strip():
+                    last_err = f"Empty response ({model_id})"
+                    continue
+                return data
+            except PermissionError:
+                raise
+            except Exception as exc:
+                last_err = type(exc).__name__
+        return None
+
+    try:
+        groq_data = _attempt_groq_models(candidates)
+        if not groq_data and saw_model_not_found:
+            extra_models = _discover_groq_chat_models(groq_key, tried)
+            if extra_models:
+                groq_data = _attempt_groq_models(extra_models)
+    except PermissionError:
+        return jsonify(error="The active Groq API Key was rejected (401). Please verify your Groq API Key in Settings."), 400
+
+    if not groq_data:
+        return jsonify(
+            error=f"Groq AI could not process the request right now ({last_err}). Please verify your Groq API key or network connectivity and try again."
+        ), 502
+
+    try:
+        raw_content = str(groq_data["choices"][0]["message"]["content"])
+        parsed = _extract_json_payload(raw_content)
+        reply_text = scrub_llm_output(str(parsed.get("reply") or "").strip())
+        actions = _validate_assistant_actions(parsed.get("actions"))
+        if not reply_text:
+            raise ValueError("Empty reply")
+        return jsonify(reply=reply_text, actions=actions, keySource=key_source, masked=True, provider="groq")
+    except Exception:
+        return jsonify(
+            error="Groq returned an unexpected format. Please try asking again cleanly."
+        ), 502
+
+
+@app.get("/<path:path>")
+def spa_fallback(path):
+    if path == "api" or path.startswith("api/"):
+        return jsonify(error="Not found."), 404
+    if (FRONTEND_DIST / "index.html").exists():
+        dist_root = FRONTEND_DIST.resolve()
+        candidate = (FRONTEND_DIST / path).resolve()
+        if candidate.is_file() and candidate.is_relative_to(dist_root):
+            return send_from_directory(FRONTEND_DIST, path)
+        return send_from_directory(FRONTEND_DIST, "index.html")
+    return jsonify(error="Not found."), 404
 
 
 if __name__ == "__main__":

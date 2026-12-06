@@ -1,0 +1,186 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model (Prototype Security Rules - Review Before Prod)
+// ===============================================================
+//
+// Collection: users/{userId}
+//   - uid: string (required, matches userId)
+//   - displayName: string (optional, <= 120 chars)
+//   - email: string (optional, valid email)
+//   - photoURL: string (optional, http/https URL <= 500 chars)
+//   - updatedAt: string (optional, <= 50 chars)
+//
+// Collection: users/{userId}/scans/{scanId}
+//   - uid: string (required, matches userId)
+//   - topClass: string (required, 1..100 chars)
+//   - riskTier: string (required, 'high' | 'moderate' | 'low')
+//   - riskLabel: string (required, 1..140 chars)
+//   - confidence: number (required, 0..1)
+//   - redFlags: list (required, <= 5 items)
+//   - scores: list (required, <= 9 items)
+//   - notes: string (optional, <= 1000 chars)
+//   - clinicName: string (optional, <= 150 chars)
+//   - thumbnail: string (optional, <= 150000 chars)
+//   - createdAt: string (required, 1..50 chars)
+//
+// Collection: users/{userId}/prescriptions/{rxId}
+//   - uid: string (required, matches userId)
+//   - doctorName: string (required, 1..120 chars)
+//   - clinicName: string (optional, <= 150 chars)
+//   - visitDate: string (required, 1..40 chars)
+//   - condition: string (optional, <= 120 chars)
+//   - medications: list (required, <= 20 items)
+//   - followUpDate: string (optional, <= 40 chars)
+//   - notes: string (optional, <= 2000 chars)
+//   - scanId: string (optional, <= 120 chars)
+//   - createdAt: string (required, 1..50 chars)
+//
+// Collection: users/{userId}/savedDoctors/{docId}
+//   - uid: string (required, matches userId)
+//   - name: string (required, 1..150 chars)
+//   - lat: number (required, -90..90)
+//   - lon: number (required, -180..180)
+//   - phone: string (optional, <= 50 chars)
+//   - skin: bool (required)
+//   - savedAt: string (required, 1..50 chars)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function uidMatches(userId) {
+      return request.resource.data.uid is string &&
+        request.resource.data.uid == userId &&
+        request.resource.data.uid == request.auth.uid;
+    }
+
+    function uidImmutable() {
+      return !('uid' in resource.data) || request.resource.data.uid == resource.data.uid;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function validStr(field, minLen, maxLen) {
+      return request.resource.data[field] is string &&
+        request.resource.data[field].size() >= minLen &&
+        request.resource.data[field].size() <= maxLen;
+    }
+
+    function optionalStr(field, maxLen) {
+      return !(field in request.resource.data) ||
+        (request.resource.data[field] is string &&
+         request.resource.data[field].size() <= maxLen);
+    }
+
+    function isValidProfile(userId) {
+      return hasOnlyAllowedFields(['uid', 'displayName', 'email', 'photoURL', 'updatedAt']) &&
+        uidMatches(userId) &&
+        optionalStr('displayName', 120) &&
+        optionalStr('email', 160) &&
+        optionalStr('photoURL', 500) &&
+        optionalStr('updatedAt', 50);
+    }
+
+    function isValidScan(userId) {
+      return hasRequiredFields(['uid', 'topClass', 'riskTier', 'riskLabel', 'confidence', 'redFlags', 'scores', 'createdAt']) &&
+        hasOnlyAllowedFields(['uid', 'topClass', 'riskTier', 'riskLabel', 'confidence', 'redFlags', 'scores', 'notes', 'clinicName', 'thumbnail', 'createdAt']) &&
+        uidMatches(userId) &&
+        validStr('topClass', 1, 100) &&
+        request.resource.data.riskTier in ['high', 'moderate', 'low'] &&
+        validStr('riskLabel', 1, 140) &&
+        request.resource.data.confidence is number &&
+        request.resource.data.confidence >= 0 &&
+        request.resource.data.confidence <= 1 &&
+        request.resource.data.redFlags is list &&
+        request.resource.data.redFlags.size() <= 5 &&
+        request.resource.data.scores is list &&
+        request.resource.data.scores.size() <= 9 &&
+        validStr('createdAt', 1, 50) &&
+        optionalStr('notes', 1000) &&
+        optionalStr('clinicName', 150) &&
+        optionalStr('thumbnail', 150000);
+    }
+
+    function isValidPrescription(userId) {
+      return hasRequiredFields(['uid', 'doctorName', 'visitDate', 'medications', 'createdAt']) &&
+        hasOnlyAllowedFields(['uid', 'doctorName', 'clinicName', 'visitDate', 'condition', 'medications', 'followUpDate', 'notes', 'scanId', 'createdAt']) &&
+        uidMatches(userId) &&
+        validStr('doctorName', 1, 120) &&
+        validStr('visitDate', 1, 40) &&
+        request.resource.data.medications is list &&
+        request.resource.data.medications.size() >= 1 &&
+        request.resource.data.medications.size() <= 20 &&
+        validStr('createdAt', 1, 50) &&
+        optionalStr('clinicName', 150) &&
+        optionalStr('condition', 120) &&
+        optionalStr('followUpDate', 40) &&
+        optionalStr('notes', 2000) &&
+        optionalStr('scanId', 120);
+    }
+
+    function isValidDoctor(userId) {
+      return hasRequiredFields(['uid', 'name', 'lat', 'lon', 'skin', 'savedAt']) &&
+        hasOnlyAllowedFields(['uid', 'name', 'lat', 'lon', 'phone', 'skin', 'savedAt']) &&
+        uidMatches(userId) &&
+        validStr('name', 1, 150) &&
+        request.resource.data.lat is number &&
+        request.resource.data.lat >= -90 &&
+        request.resource.data.lat <= 90 &&
+        request.resource.data.lon is number &&
+        request.resource.data.lon >= -180 &&
+        request.resource.data.lon <= 180 &&
+        request.resource.data.skin is bool &&
+        validStr('savedAt', 1, 50) &&
+        optionalStr('phone', 50);
+    }
+
+    match /users/{userId} {
+      allow read: if isOwner(userId);
+      allow create: if isOwner(userId) && isValidProfile(userId);
+      allow update: if isOwner(userId) && uidImmutable() && isValidProfile(userId);
+      allow delete: if isOwner(userId);
+
+      match /scans/{scanId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidScan(userId);
+        allow update: if isOwner(userId) && uidImmutable() && isValidScan(userId);
+        allow delete: if isOwner(userId);
+      }
+
+      match /prescriptions/{rxId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidPrescription(userId);
+        allow update: if isOwner(userId) && uidImmutable() && isValidPrescription(userId);
+        allow delete: if isOwner(userId);
+      }
+
+      match /savedDoctors/{docId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidDoctor(userId);
+        allow update: if isOwner(userId) && uidImmutable() && isValidDoctor(userId);
+        allow delete: if isOwner(userId);
+      }
+    }
+
+    // Default deny everything else
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

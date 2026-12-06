@@ -5,3 +5,8 @@ flask
 pillow
 requests
 gunicorn
+psycopg[binary]
+boto3
+python-dotenv
+google-auth
+firebase-admin
