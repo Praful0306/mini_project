@@ -12,23 +12,25 @@ import { Button } from '@/components/ui/primitives'
 import { TRANSLATIONS } from '@/data/translations'
 import type { LangCode } from '@/types/app'
 
+export type SkinPhotoQualityStatus = 'idle' | 'checking' | 'good' | 'warn' | 'poor'
+
+export interface SkinPhotoQualityResult {
+  status: SkinPhotoQualityStatus
+  issues: string[]
+}
+
 export interface CenterCropCameraProps {
   lang: LangCode
   selectedFile: File | null
   previewUrl: string
   onSelectFile: (file: File) => void
   onClear: () => void
-}
-
-type QualityStatus = 'idle' | 'checking' | 'good' | 'warn'
-
-interface QualityResult {
-  status: QualityStatus
-  issues: string[]
+  onQualityChange?: (q: SkinPhotoQualityResult) => void
 }
 
 const VALID_EXTENSIONS = new Set(['jpg', 'jpeg', 'png'])
 const VALID_MIMES = new Set(['image/jpeg', 'image/jpg', 'image/png'])
+const IDLE_QUALITY: SkinPhotoQualityResult = { status: 'idle', issues: [] }
 
 function isValidSkinImage(file: File): boolean {
   const mime = (file.type || '').toLowerCase()
@@ -46,7 +48,7 @@ function evaluateCenterSquareQuality(
   srcW: number,
   srcH: number,
   ui: (typeof TRANSLATIONS)['en']['ui'],
-): QualityResult {
+): SkinPhotoQualityResult {
   if (srcW < 32 || srcH < 32) {
     return { status: 'idle', issues: [] }
   }
@@ -103,20 +105,38 @@ function evaluateCenterSquareQuality(
   const lapVar = lapCount > 0 ? lapSqSum / lapCount - lapMean * lapMean : 0
 
   const issues: string[] = []
-  if (mean < 52) {
+  let isPoor = false
+
+  if (srcW < 160 || srcH < 160) {
+    issues.push('Resolution too low — capture a sharper close-up of the skin spot.')
+    isPoor = true
+  }
+  if (mean < 40) {
     issues.push(ui.qualityTooDark)
+    isPoor = true
+  } else if (mean < 52) {
+    issues.push(ui.qualityTooDark)
+  } else if (mean > 235) {
+    issues.push(ui.qualityTooBright)
+    isPoor = true
   } else if (mean > 218) {
     issues.push(ui.qualityTooBright)
   }
-  if (stdDev < 18) {
+  if (stdDev < 8) {
+    issues.push('No clear skin lesion detail or border detected — center the spot closely.')
+    isPoor = true
+  } else if (stdDev < 18) {
     issues.push(ui.qualityLowContrast)
   }
-  if (lapVar < 42) {
+  if (lapVar < 10 || lapVar > 6000) {
+    issues.push(ui.qualityBlurry)
+    isPoor = true
+  } else if (lapVar < 22) {
     issues.push(ui.qualityBlurry)
   }
 
   return {
-    status: issues.length > 0 ? 'warn' : 'good',
+    status: isPoor ? 'poor' : issues.length > 0 ? 'warn' : 'good',
     issues,
   }
 }
@@ -127,6 +147,7 @@ export function CenterCropCamera({
   previewUrl,
   onSelectFile,
   onClear,
+  onQualityChange,
 }: CenterCropCameraProps) {
   const t = TRANSLATIONS[lang].ui
   const inputRef = React.useRef<HTMLInputElement | null>(null)
@@ -139,7 +160,7 @@ export function CenterCropCamera({
   const [facingMode, setFacingMode] = React.useState<'environment' | 'user'>('environment')
   const [cameraReady, setCameraReady] = React.useState(false)
   const [errorMsg, setErrorMsg] = React.useState<string>('')
-  const [quality, setQuality] = React.useState<QualityResult>({ status: 'idle', issues: [] })
+  const [quality, setQuality] = React.useState<SkinPhotoQualityResult>({ status: 'idle', issues: [] })
 
   const stopStreamOnly = React.useCallback(() => {
     if (streamRef.current) {
@@ -250,8 +271,12 @@ export function CenterCropCamera({
     }
   }, [previewUrl, cameraOpen, t])
 
-  const effectiveQuality: QualityResult =
-    !previewUrl && !cameraOpen ? { status: 'idle', issues: [] } : quality
+  const effectiveQuality: SkinPhotoQualityResult =
+    !previewUrl && !cameraOpen ? IDLE_QUALITY : quality
+
+  React.useEffect(() => {
+    onQualityChange?.(effectiveQuality)
+  }, [effectiveQuality, onQualityChange])
 
   const handleIncomingFile = (file: File | undefined | null) => {
     if (!file) return
@@ -477,28 +502,41 @@ export function CenterCropCamera({
         </div>
       )}
 
-      {/* Non-blocking center-crop quality feedback */}
+      {/* Center-crop skin photo quality gate */}
       {(previewUrl || cameraOpen) && effectiveQuality.status !== 'idle' && (
         <div
+          data-testid="photo-quality-badge"
           className={`rounded-xl border px-3 py-2.5 text-xs ${
             effectiveQuality.status === 'good'
               ? 'border-emerald-200 bg-emerald-50/90 text-emerald-900 dark:border-emerald-400/35 dark:bg-emerald-950/55 dark:text-emerald-100'
-              : effectiveQuality.status === 'warn'
-                ? 'border-amber-200 bg-amber-50/90 text-amber-900 dark:border-amber-400/35 dark:bg-amber-950/55 dark:text-amber-100'
-                : 'border-slate-200 bg-slate-50 text-slate-700 dark:border-white/15 dark:bg-white/8 dark:text-slate-200'
+              : effectiveQuality.status === 'poor'
+                ? 'border-red-300 bg-red-50/95 text-red-900 dark:border-red-400/45 dark:bg-red-950/70 dark:text-red-100'
+                : effectiveQuality.status === 'warn'
+                  ? 'border-amber-200 bg-amber-50/90 text-amber-900 dark:border-amber-400/35 dark:bg-amber-950/55 dark:text-amber-100'
+                  : 'border-slate-200 bg-slate-50 text-slate-700 dark:border-white/15 dark:bg-white/8 dark:text-slate-200'
           }`}
         >
           <div className="flex items-center gap-1.5 font-semibold">
             {effectiveQuality.status === 'good' ? (
               <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700 dark:text-emerald-400" />
             ) : (
-              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+              <AlertTriangle
+                className={`h-4 w-4 shrink-0 ${
+                  effectiveQuality.status === 'poor'
+                    ? 'text-red-600 dark:text-red-400'
+                    : 'text-amber-600 dark:text-amber-400'
+                }`}
+              />
             )}
-            <span>{t.qualityTitle}</span>
+            <span>
+              {effectiveQuality.status === 'poor'
+                ? 'Retake Recommended · Poor Skin Photo Quality'
+                : t.qualityTitle}
+            </span>
           </div>
           {effectiveQuality.status === 'checking' && <p className="mt-1">{t.qualityChecking}</p>}
           {effectiveQuality.status === 'good' && <p className="mt-1">{t.qualityGood}</p>}
-          {effectiveQuality.status === 'warn' && (
+          {(effectiveQuality.status === 'warn' || effectiveQuality.status === 'poor') && (
             <ul className="mt-1 list-disc space-y-0.5 pl-4">
               {effectiveQuality.issues.map((issue) => (
                 <li key={issue}>{issue}</li>

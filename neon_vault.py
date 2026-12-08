@@ -304,6 +304,38 @@ def _send_welcome_async(display_name: str, email: str, app_origin: str = "") -> 
     threading.Thread(target=_worker, daemon=True).start()
 
 
+def send_followup_reminder_email(
+    to_email: str,
+    doctor_name: str,
+    clinic_name: str,
+    follow_up_date: str,
+    follow_up_time: str,
+    app_origin: str = "",
+) -> None:
+    """Send a strictly transactional dermatology check-up reminder to the signed-in user's email."""
+    clean_email = to_email.strip()
+    if "@" not in clean_email or len(clean_email) > 160:
+        raise ValueError("Verified email address required for follow-up reminder.")
+    if not is_smtp_configured():
+        raise RuntimeError("Email reminders require SMTP configuration.")
+    doc = (doctor_name or "your dermatologist").strip()[:100]
+    clinic = f" at {clinic_name.strip()[:120]}" if clinic_name and clinic_name.strip() else ""
+    url = app_origin.rstrip("/") or "https://mini-project-49c95.firebaseapp.com"
+    subject = f"DermaAI Skin Check-Up Reminder: {follow_up_date} ({follow_up_time or '10:00'})"
+    intro = (
+        f"Reminder for your upcoming dermatology skin spot follow-up with {doc}{clinic} "
+        f"on {follow_up_date} at {follow_up_time or '10:00'}. "
+        "Remember to avoid heavy makeup on the examined skin area and carry your Day-1 scan comparison."
+    )
+    footer = (
+        "You requested this check-up reminder from DermaAI Calendar. "
+        "Educational screening aid only — consult your dermatologist for medical decisions."
+    )
+    html_body = _brand_email_html("Dermatology Check-Up Reminder", intro, "Open DermaAI Calendar", url, footer)
+    text_body = f"{intro}\n\nOpen DermaAI: {url}\n\n{footer}"
+    _send_html_email(clean_email, subject, html_body, text_body)
+
+
 def is_neon_configured() -> bool:
     return bool(DATABASE_URL and FIREBASE_PROJECT_ID)
 

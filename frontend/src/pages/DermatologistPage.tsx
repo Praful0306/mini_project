@@ -15,6 +15,7 @@ import {
   Phone,
   Search,
   Sparkles,
+  Sun,
   Trash2,
 } from 'lucide-react'
 import { Badge, Button, Card, Input } from '@/components/ui/primitives'
@@ -109,6 +110,7 @@ export function DermatologistPage({
   const [showMap, setShowMap] = React.useState(false)
   const [mapOffline, setMapOffline] = React.useState(false)
   const [savingName, setSavingName] = React.useState<string | null>(null)
+  const [uvInfo, setUvInfo] = React.useState<{ current: number; max: number } | null>(null)
 
   const mapContainerRef = React.useRef<HTMLDivElement | null>(null)
   const mapInstanceRef = React.useRef<L.Map | null>(null)
@@ -151,6 +153,24 @@ export function DermatologistPage({
       setCenter({ lat: data.lat, lon: data.lon, label: data.locationLabel || payload.city || t.useGpsBtn })
       setPlaces(data.places)
       setShowMap(true)
+      // Free keyless Open-Meteo UV index lookup for sun-linked skin lesion protection (never blocks clinic results)
+      setUvInfo(null)
+      fetch(
+        `https://api.open-meteo.com/v1/forecast?latitude=${data.lat}&longitude=${data.lon}&current=uv_index&daily=uv_index_max&forecast_days=1`,
+      )
+        .then((r) => (r.ok ? r.json() : null))
+        .then((uvJson: { current?: { uv_index?: number }; daily?: { uv_index_max?: number[] } } | null) => {
+          if (reqId !== searchReqIdRef.current || !uvJson) return
+          const cur = Number(uvJson.current?.uv_index)
+          const mx = Number(uvJson.daily?.uv_index_max?.[0])
+          if (!Number.isNaN(cur) || !Number.isNaN(mx)) {
+            setUvInfo({
+              current: Number.isNaN(cur) ? 0 : cur,
+              max: Number.isNaN(mx) ? 0 : mx,
+            })
+          }
+        })
+        .catch(() => {})
     } catch (err) {
       if (reqId === searchReqIdRef.current) {
         setErrorMsg(err instanceof Error ? err.message : t.mapOfflineFallback)
@@ -598,6 +618,29 @@ export function DermatologistPage({
               : ` Results dynamically filter strictly within ${radiusKm} km of your searched location.`}
           </span>
         </div>
+
+        {uvInfo && center && (
+          <div
+            data-testid="uv-advisory-card"
+            className={`flex flex-wrap items-center gap-2 rounded-xl border px-3 py-2 text-xs ${
+              uvInfo.max >= 6
+                ? 'border-amber-400/40 bg-amber-500/12 text-amber-900 dark:text-amber-200'
+                : 'border-emerald-400/35 bg-emerald-500/10 text-emerald-900 dark:text-emerald-200'
+            }`}
+          >
+            <Sun className="h-4 w-4 shrink-0 text-amber-500" aria-hidden="true" />
+            <span>
+              <strong>Skin UV Risk ({center.label}):</strong> Current UV{' '}
+              <strong>{uvInfo.current.toFixed(1)}</strong> · Today&apos;s Peak{' '}
+              <strong>{uvInfo.max.toFixed(1)}</strong> —{' '}
+              {uvInfo.max >= 6
+                ? 'High UV exposure risks worsening pigmented/actinic spots; wear SPF 30+ and shade 11am–3pm.'
+                : uvInfo.max >= 3
+                  ? 'Moderate UV; apply SPF 30+ on exposed lesions during midday.'
+                  : 'Low UV; continue routine sun protection on healing skin spots.'}
+            </span>
+          </div>
+        )}
 
         {errorMsg && (
           <div

@@ -10,12 +10,14 @@ import {
   ExternalLink,
   FileText,
   History,
+  Layers,
   Link2,
   Pill,
   Plus,
   Printer,
   Search,
   ShieldCheck,
+  Stethoscope,
   Trash2,
   UserCheck,
   X,
@@ -58,6 +60,7 @@ export interface HistoryVaultPageProps {
   onPrescriptionDeleted: (id: string) => void
   initialCompareOpen?: boolean
   onBackDashboard?: () => void
+  onOpenDoctors?: () => void
 }
 
 type VaultTab = 'scans' | 'prescriptions'
@@ -77,6 +80,14 @@ function todayIsoDate(): string {
   return new Date().toISOString().slice(0, 10)
 }
 
+const ABCDE_CHECKS = [
+  { id: 'A', label: 'A · Asymmetry changed' },
+  { id: 'B', label: 'B · Border became uneven / notched' },
+  { id: 'C', label: 'C · Color darkened or multi-shade' },
+  { id: 'D', label: 'D · Diameter expanded (> 6 mm)' },
+  { id: 'E', label: 'E · Evolving (bleeding, itching, crusting)' },
+] as const
+
 export function HistoryVaultPage({
   user,
   lang,
@@ -88,6 +99,7 @@ export function HistoryVaultPage({
   onPrescriptionDeleted,
   initialCompareOpen = false,
   onBackDashboard,
+  onOpenDoctors,
 }: HistoryVaultPageProps) {
   const t = TRANSLATIONS[lang].ui
 
@@ -122,6 +134,26 @@ export function HistoryVaultPage({
   const [savingRx, setSavingRx] = React.useState(false)
   const [updatingRxId, setUpdatingRxId] = React.useState<string | null>(null)
   const [deletingId, setDeletingId] = React.useState<string | null>(null)
+  const [compareViewMode, setCompareViewMode] = React.useState<'side' | 'overlay' | 'blink'>('side')
+  const [compareBlendPct, setCompareBlendPct] = React.useState(50)
+  const [blinkShowAfter, setBlinkShowAfter] = React.useState(true)
+  const [abcdeChecked, setAbcdeChecked] = React.useState<string[]>([])
+  const [showVisitBrief, setShowVisitBrief] = React.useState(false)
+  const [briefDateLabel] = React.useState(() => new Date().toLocaleDateString())
+
+  React.useEffect(() => {
+    if (!showCompare || compareViewMode !== 'blink') return
+    const timer = window.setInterval(() => {
+      setBlinkShowAfter((prev) => !prev)
+    }, 900)
+    return () => window.clearInterval(timer)
+  }, [showCompare, compareViewMode])
+
+  const toggleAbcdeFlag = (id: string) => {
+    setAbcdeChecked((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
+    )
+  }
 
   const filteredScans = React.useMemo(() => {
     const q = scanQuery.trim().toLowerCase()
@@ -388,8 +420,112 @@ export function HistoryVaultPage({
             <span>{t.tabPrescriptions}</span>
             <Badge variant="default">{prescriptions.length}</Badge>
           </button>
+
+          {(scans.length > 0 || prescriptions.length > 0) && (
+            <button
+              type="button"
+              data-testid="doctor-visit-brief-btn"
+              onClick={() => setShowVisitBrief((v) => !v)}
+              className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold transition-colors cursor-pointer ${
+                showVisitBrief
+                  ? 'bg-teal-700 text-white shadow-sm dark:bg-teal-600'
+                  : 'text-slate-700 hover:bg-white/80 dark:text-slate-200 dark:hover:bg-white/10'
+              }`}
+            >
+              <Printer className="h-4 w-4" />
+              <span>{showVisitBrief ? 'Hide Visit Brief' : 'Doctor Visit Brief (SOAP)'}</span>
+            </button>
+          )}
         </div>
       </Card>
+
+      {/* Skin Triage Clinical SOAP Visit Brief (Print / PDF Ready) */}
+      {showVisitBrief && (scans.length > 0 || prescriptions.length > 0) && (
+        <Card
+          data-testid="doctor-visit-brief-sheet"
+          className="space-y-4 border border-teal-500/35 bg-white dark:bg-[#071112]"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3 dark:border-white/12">
+            <div>
+              <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-teal-700 dark:text-teal-300">
+                Skin Triage Handoff Sheet · Educational Aid Only
+              </p>
+              <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                Dermatologist Consultation Brief (SOAP Summary)
+              </h3>
+              <p className="text-xs text-slate-600 dark:text-slate-300">
+                Patient: {user.displayName || 'Patient'} · Generated {briefDateLabel} · Bring or print for your dermatology exam.
+              </p>
+            </div>
+            <div className="no-print flex items-center gap-2">
+              <Button type="button" size="sm" onClick={() => window.print()}>
+                <Printer className="h-4 w-4" />
+                Print / Save PDF
+              </Button>
+              <Button type="button" size="sm" variant="outline" onClick={() => setShowVisitBrief(false)}>
+                Close
+              </Button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2 text-xs">
+            <div className="space-y-2 rounded-xl border border-slate-200 p-3 dark:border-white/12">
+              <p className="font-bold uppercase tracking-wider text-teal-700 dark:text-teal-300">
+                S · Subjective Skin Timeline &amp; Red Flags
+              </p>
+              <p className="text-slate-700 dark:text-slate-200">
+                <strong>Recorded Skin Spots:</strong>{' '}
+                {Array.from(new Set(scans.map((s) => s.spotLabel).filter(Boolean))).join(', ') || 'Not specified'}
+              </p>
+              <p className="text-slate-700 dark:text-slate-200">
+                <strong>Skin Flare Triggers:</strong>{' '}
+                {Array.from(new Set(scans.flatMap((s) => s.triggers || []))).join(', ') || 'None noted'}
+              </p>
+              <p className="text-slate-700 dark:text-slate-200">
+                <strong>Skin Red Flags Noted:</strong>{' '}
+                {Array.from(new Set(scans.flatMap((s) => s.redFlags || []))).join(', ') || 'None checked'}
+              </p>
+              {abcdeChecked.length > 0 && (
+                <p className="font-semibold text-red-700 dark:text-red-300">
+                  <strong>Patient ABCDE Spot Changes Flagged:</strong>{' '}
+                  {ABCDE_CHECKS.filter((c) => abcdeChecked.includes(c.id))
+                    .map((c) => c.label)
+                    .join(' · ')}
+                </p>
+              )}
+            </div>
+
+            <div className="space-y-2 rounded-xl border border-slate-200 p-3 dark:border-white/12">
+              <p className="font-bold uppercase tracking-wider text-teal-700 dark:text-teal-300">
+                O · Recent AI Skin Scan Logs &amp; Topicals Tried
+              </p>
+              {scans.slice(0, 3).map((s) => (
+                <div key={s.id} className="flex items-center justify-between gap-2 border-b border-slate-200/60 pb-1 last:border-0 dark:border-white/10">
+                  <span className="font-medium text-slate-900 dark:text-white">
+                    {new Date(s.createdAt).toLocaleDateString()} · {getDiseaseTranslation(lang, s.topClass).name}
+                    {s.spotLabel ? ` (${s.spotLabel})` : ''}
+                  </span>
+                  <Badge variant={s.riskTier}>
+                    {s.riskTier.toUpperCase()} · {(s.confidence * 100).toFixed(0)}%
+                  </Badge>
+                </div>
+              ))}
+              {prescriptions.slice(0, 3).map((rx) => (
+                <p key={rx.id} className="text-slate-700 dark:text-slate-200">
+                  <strong>Rx ({rx.doctorName}):</strong>{' '}
+                  {rx.medications.map((m) => m.name).join(', ')}{' '}
+                  <span className={rx.outcome === 'irritated' ? 'font-semibold text-red-600 dark:text-red-300' : 'text-teal-700 dark:text-teal-300'}>
+                    [{rx.outcome || 'ongoing'}]
+                  </span>
+                </p>
+              ))}
+            </div>
+          </div>
+          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+            Pre-Visit Dermatology Tip: Avoid heavy makeup, tinted creams, or nail polish on affected areas before your Total Body Skin Exam.
+          </p>
+        </Card>
+      )}
 
       {activeTab === 'scans' ? (
         <div className="space-y-4">
@@ -444,16 +580,101 @@ export function HistoryVaultPage({
           {/* Same-Spot Flare Compare Panel (Solves Disappearing Rash Paradox) */}
           {showCompare && scans.length >= 2 && compareBeforeScan && compareAfterScan && (
             <Card className="space-y-4 border border-teal-500/35">
-              <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <h3 className="text-sm font-bold text-slate-900 dark:text-white">
                     Same-Spot Flare Timeline Comparison
                   </h3>
                   <p className="text-xs text-slate-600 dark:text-slate-300">
-                    Compare an earlier flare photo against your latest follow-up scan side by side for your dermatologist.
+                    Compare earlier baseline vs follow-up skin spot photos with overlay blending or blink alignment.
                   </p>
                 </div>
+
+                <div className="no-print flex flex-wrap gap-1.5" role="group" aria-label="Comparison view mode">
+                  {(
+                    [
+                      { id: 'side', label: 'Side-by-Side' },
+                      { id: 'overlay', label: 'Opacity Blend Slider' },
+                      { id: 'blink', label: 'Blink Compare (0.9s)' },
+                    ] as const
+                  ).map((mode) => (
+                    <button
+                      key={mode.id}
+                      type="button"
+                      data-testid={`compare-mode-${mode.id}`}
+                      onClick={() => setCompareViewMode(mode.id)}
+                      className={`inline-flex items-center gap-1 rounded-full px-3 py-1 text-xs font-semibold transition-colors cursor-pointer ${
+                        compareViewMode === mode.id
+                          ? 'bg-teal-700 text-white shadow-xs dark:bg-teal-600'
+                          : 'border border-slate-200 bg-white text-slate-700 hover:bg-teal-50 dark:border-white/15 dark:bg-white/8 dark:text-slate-200'
+                      }`}
+                    >
+                      <Layers className="h-3 w-3" />
+                      <span>{mode.label}</span>
+                    </button>
+                  ))}
+                </div>
               </div>
+
+              {(compareViewMode === 'overlay' || compareViewMode === 'blink') && (
+                <div className="rounded-2xl border border-teal-500/25 bg-slate-950/90 p-4 space-y-3 text-white">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-semibold text-teal-300">
+                      {compareViewMode === 'blink'
+                        ? blinkShowAfter
+                          ? `Showing: Latest Follow-Up (${new Date(compareAfterScan.createdAt).toLocaleDateString()})`
+                          : `Showing: Earlier Baseline (${new Date(compareBeforeScan.createdAt).toLocaleDateString()})`
+                        : `Overlay Blend: ${compareBlendPct}% Latest Follow-Up`}
+                    </span>
+                    <span className="font-mono text-[11px] text-slate-300">
+                      Spot: {compareAfterScan.spotLabel || compareBeforeScan.spotLabel || 'Skin Spot'}
+                    </span>
+                  </div>
+                  <div className="relative mx-auto h-64 w-64 overflow-hidden rounded-xl border border-white/20 bg-black">
+                    {(compareBeforeScan.imageUrl || compareBeforeScan.thumbnail) && (
+                      <img
+                        src={compareBeforeScan.imageUrl || compareBeforeScan.thumbnail}
+                        alt="Baseline skin scan"
+                        className="absolute inset-0 h-full w-full object-contain"
+                      />
+                    )}
+                    {(compareAfterScan.imageUrl || compareAfterScan.thumbnail) && (
+                      <img
+                        src={compareAfterScan.imageUrl || compareAfterScan.thumbnail}
+                        alt="Latest follow-up skin scan"
+                        style={{
+                          opacity:
+                            compareViewMode === 'blink'
+                              ? blinkShowAfter
+                                ? 1
+                                : 0
+                              : compareBlendPct / 100,
+                        }}
+                        className="absolute inset-0 h-full w-full object-contain transition-opacity duration-200"
+                      />
+                    )}
+                  </div>
+                  {compareViewMode === 'overlay' && (
+                    <div className="mx-auto max-w-xs space-y-1">
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        value={compareBlendPct}
+                        aria-label="Blend between earlier and latest scan"
+                        onChange={(e) => setCompareBlendPct(Number(e.target.value))}
+                        className="w-full accent-teal-400 cursor-pointer"
+                      />
+                      <div className="flex justify-between text-[11px] text-slate-300">
+                        <span>Earlier Baseline</span>
+                        <span>50/50</span>
+                        <span>Latest Follow-Up</span>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
               <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
                 {[
                   {
@@ -515,6 +736,57 @@ export function HistoryVaultPage({
                     </p>
                   </div>
                 ))}
+              </div>
+
+              {/* Strict Skin-Only ABCDE Spot Evolution Checklist */}
+              <div className="rounded-2xl border border-amber-500/30 bg-amber-500/8 p-3.5 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-slate-900 dark:text-white">
+                    ABCDE Skin Spot Change Check (Between These Two Scans)
+                  </span>
+                  <span className="text-[11px] text-slate-600 dark:text-slate-300">
+                    Check any visible skin change:
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {ABCDE_CHECKS.map((item) => {
+                    const active = abcdeChecked.includes(item.id)
+                    return (
+                      <label
+                        key={item.id}
+                        className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium cursor-pointer transition-colors ${
+                          active
+                            ? 'border-red-400 bg-red-500/20 text-red-900 dark:text-red-100'
+                            : 'border-slate-200 bg-white/80 text-slate-700 dark:border-white/15 dark:bg-white/6 dark:text-slate-200'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={active}
+                          onChange={() => toggleAbcdeFlag(item.id)}
+                          className="h-3.5 w-3.5 accent-red-600"
+                        />
+                        <span>{item.label}</span>
+                      </label>
+                    )
+                  })}
+                </div>
+                {abcdeChecked.length > 0 && (
+                  <div
+                    data-testid="abcde-evolution-flag"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-red-400/45 bg-red-950/60 px-3 py-2 text-xs text-red-100"
+                  >
+                    <span className="font-semibold">
+                      Skin Spot Evolution Flagged ({abcdeChecked.join(', ')}) — Recommended to schedule an in-person dermatologist check.
+                    </span>
+                    {onOpenDoctors && (
+                      <Button type="button" size="sm" variant="destructive" onClick={onOpenDoctors}>
+                        <Stethoscope className="h-3.5 w-3.5" />
+                        Find Dermatologist
+                      </Button>
+                    )}
+                  </div>
+                )}
               </div>
             </Card>
           )}

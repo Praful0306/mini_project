@@ -1,5 +1,6 @@
 import * as React from 'react'
 import {
+  AlertTriangle,
   ArrowLeft,
   Calendar,
   CalendarClock,
@@ -11,6 +12,7 @@ import {
   Download,
   ExternalLink,
   FolderHeart,
+  Mail,
   MapPin,
   Plus,
   Stethoscope,
@@ -27,7 +29,12 @@ import {
   downloadCalendarIcs,
   getUpcomingAppointments,
 } from '@/lib/calendar'
-import { removePrescription, savePrescription, updatePrescriptionMeta } from '@/lib/vaultStore'
+import {
+  removePrescription,
+  savePrescription,
+  sendFollowUpEmailReminder,
+  updatePrescriptionMeta,
+} from '@/lib/vaultStore'
 import type {
   AppUser,
   LangCode,
@@ -102,6 +109,31 @@ export function CalendarPage({
   const [lastSavedRx, setLastSavedRx] = React.useState<PrescriptionRecord | null>(null)
   const [selectedDayFilter, setSelectedDayFilter] = React.useState<string>('')
   const [updatingOutcomeId, setUpdatingOutcomeId] = React.useState<string | null>(null)
+  const [emailingRxId, setEmailingRxId] = React.useState<string | null>(null)
+  const [emailReminderStatus, setEmailReminderStatus] = React.useState('')
+
+  const irritatedPrescriptions = React.useMemo(
+    () => prescriptions.filter((rx) => rx.outcome === 'irritated'),
+    [prescriptions],
+  )
+
+  const handleSendEmailReminder = async (rx: PrescriptionRecord) => {
+    if (!rx.followUpDate) return
+    setEmailingRxId(rx.id)
+    setEmailReminderStatus('')
+    try {
+      await sendFollowUpEmailReminder(user, rx)
+      setEmailReminderStatus(
+        `Follow-up skin check-up reminder emailed for ${rx.followUpDate} (${rx.doctorName}).`,
+      )
+    } catch (err) {
+      setEmailReminderStatus(
+        err instanceof Error ? err.message : 'Could not send email reminder.',
+      )
+    } finally {
+      setEmailingRxId(null)
+    }
+  }
 
   const upcomingAppointments = React.useMemo(
     () => getUpcomingAppointments(prescriptions),
@@ -265,6 +297,42 @@ export function CalendarPage({
           </Button>
         </div>
       </Card>
+
+      {/* Skin Topical Reaction Flag */}
+      {irritatedPrescriptions.length > 0 && (
+        <div
+          data-testid="topical-irritation-alert"
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-red-300 bg-red-50/90 px-4 py-3 text-xs text-red-900 dark:border-red-400/45 dark:bg-red-950/60 dark:text-red-100"
+        >
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-600 dark:text-red-300" />
+            <div>
+              <p className="font-bold">
+                Topical Skin Reaction Flagged ({irritatedPrescriptions.length})
+              </p>
+              <p className="mt-0.5 opacity-90">
+                You marked a prescribed skin treatment as <strong>Irritated Skin</strong> (
+                {irritatedPrescriptions
+                  .map((r) => r.medications.map((m) => m.name).join(', ') || r.doctorName)
+                  .slice(0, 2)
+                  .join('; ')}
+                ). Avoid re-applying irritating products and consult a dermatologist promptly.
+              </p>
+            </div>
+          </div>
+          <Button type="button" size="sm" variant="destructive" onClick={onOpenDoctors}>
+            <Stethoscope className="h-3.5 w-3.5" />
+            Find Dermatologist
+          </Button>
+        </div>
+      )}
+
+      {emailReminderStatus && (
+        <div className="rounded-xl border border-teal-500/35 bg-teal-500/10 px-3.5 py-2 text-xs font-medium text-teal-900 dark:text-teal-100">
+          {emailReminderStatus}
+        </div>
+      )}
 
       {/* Main 2-Column Scheduler + Monthly Calendar Grid */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
@@ -609,6 +677,18 @@ export function CalendarPage({
                           <Download className="h-3 w-3" />
                           .ics
                         </Button>
+                        {!user.isDemo && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={emailingRxId === rx.id}
+                            onClick={() => void handleSendEmailReminder(rx)}
+                          >
+                            <Mail className="h-3 w-3" />
+                            {emailingRxId === rx.id ? 'Sending...' : 'Email Reminder'}
+                          </Button>
+                        )}
                       </div>
                     )}
                   </div>

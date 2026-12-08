@@ -394,3 +394,21 @@ export async function sendAssistantChat(
     body: JSON.stringify(payload),
   })
 }
+
+export async function sendFollowUpEmailReminder(
+  user: AppUser,
+  rx: PrescriptionRecord,
+): Promise<void> {
+  if (user.isDemo) {
+    throw new Error('Sign in with your verified email account to send email reminders.')
+  }
+  await apiFetch<{ ok: boolean }>('/api/vault/send-followup-reminder', {
+    method: 'POST',
+    body: JSON.stringify({
+      doctorName: rx.doctorName,
+      clinicName: rx.clinicName || '',
+      followUpDate: rx.followUpDate || '',
+      followUpTime: rx.followUpTime || '10:00',
+    }),
+  })
+}

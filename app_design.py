@@ -127,9 +127,69 @@ def to_data_url(image):
     return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
 
 
+def assess_skin_photo_quality(image, shown):
+    """Evaluate sharpness, exposure, flash glare, and contrast on the skin crop."""
+    w, h = image.size
+    tensor_255 = transforms.functional.to_tensor(shown) * 255.0
+    gray = 0.299 * tensor_255[0] + 0.587 * tensor_255[1] + 0.114 * tensor_255[2]
+    lap = gray[:-2, 1:-1] + gray[2:, 1:-1] + gray[1:-1, :-2] + gray[1:-1, 2:] - 4.0 * gray[1:-1, 1:-1]
+    blur_var = float(torch.var(lap, unbiased=False).item())
+    mean_lum = float(gray.mean().item())
+    std_lum = float(gray.std(unbiased=False).item())
+    glare_pct = float((gray > 245.0).float().mean().item())
+    dark_pct = float((gray < 20.0).float().mean().item())
+
+    poor_reasons = []
+    warn_reasons = []
+    if min(w, h) < 160:
+        poor_reasons.append("Resolution is too low — capture a sharper close-up of the skin spot.")
+    if mean_lum < 40.0 or dark_pct > 0.55:
+        poor_reasons.append("Skin photo is too dark — move into bright, even daylight.")
+    elif mean_lum < 55.0:
+        warn_reasons.append("Lighting is slightly dim — brighter indirect daylight improves accuracy.")
+
+    if mean_lum > 235.0 or glare_pct > 0.35:
+        poor_reasons.append("Severe flash glare / overexposure — disable flash and retake in soft light.")
+    elif mean_lum > 218.0 or glare_pct > 0.16:
+        warn_reasons.append("Slight surface glare visible — tilt camera slightly to avoid reflection.")
+
+    if std_lum < 8.0:
+        poor_reasons.append("Flat or blank area detected with no visible skin spot detail — center the spot closely.")
+    elif std_lum < 16.0:
+        warn_reasons.append("Low skin lesion contrast — bring the spot closer inside the center frame.")
+
+    if blur_var < 10.0:
+        poor_reasons.append("Skin spot is severely blurred — hold steady ~10–15 cm away and tap to focus.")
+    elif blur_var > 6000.0:
+        poor_reasons.append("Heavy digital noise or screen grain — capture a real camera photo directly.")
+    elif blur_var < 22.0:
+        warn_reasons.append("Image looks slightly soft — hold steady for sharper border clarity.")
+
+    if poor_reasons:
+        status = "poor"
+        score = max(10, min(45, int(round(min(blur_var, 40.0) * 0.6 + min(std_lum, 25.0) * 0.8))))
+    elif warn_reasons:
+        status = "warn"
+        score = max(48, min(78, int(round(45 + min(blur_var / 3.0, 20) + min(std_lum / 3.0, 12)))))
+    else:
+        status = "good"
+        score = max(80, min(99, int(round(76 + min(blur_var / 8.0, 14) + min(std_lum / 5.0, 9)))))
+
+    return {
+        "score": score,
+        "status": status,
+        "blurVar": round(blur_var, 1),
+        "brightness": round(mean_lum, 1),
+        "contrast": round(std_lum, 1),
+        "glarePct": round(glare_pct * 100.0, 1),
+        "warnings": poor_reasons or warn_reasons,
+    }
+
+
 def analyse(image):
-    """Return class scores and a Grad-CAM heatmap for the top class."""
+    """Return class scores, Grad-CAM heatmap, OOD uncertainty metrics, and skin photo quality."""
     shown = transforms.functional.center_crop(transforms.functional.resize(image, 256), 224)
+    quality = assess_skin_photo_quality(image, shown)
     with INFER_LOCK, torch.enable_grad():
         x = prepare(image).unsqueeze(0).requires_grad_(True)
         maps = model.features(x)
@@ -139,9 +199,17 @@ def analyse(image):
         cam = (grads.mean((2, 3), keepdim=True) * maps).sum(1, keepdim=True).relu()
         cam = nn.functional.interpolate(cam, (224, 224), mode="bilinear", align_corners=False)[0, 0]
         cam = (cam / cam.max().clamp(min=1e-8)).detach()
+        norm_entropy = float((-(scores * scores.clamp(min=1e-9).log()).sum() / math.log(len(scores))).item())
+        energy = float((-torch.logsumexp(out[0], dim=0)).item())
+    score_list = scores.detach().tolist()
+    ood_metrics = {
+        "entropy": round(norm_entropy, 3),
+        "energy": round(energy, 3),
+        "maxProb": round(max(score_list), 3),
+    }
     mask = transforms.functional.to_pil_image((cam * 0.65).unsqueeze(0))
     heat = Image.composite(Image.new("RGB", shown.size, (255, 230, 0)), shown, mask)
-    return scores.detach().tolist(), to_data_url(shown), to_data_url(heat)
+    return score_list, to_data_url(shown), to_data_url(heat), ood_metrics, quality
 
 
 app = Flask(__name__)
@@ -2259,8 +2327,8 @@ def legacy_home():
     return PAGE
 
 
-def classify_risk(ranked):
-    """Assess clinical follow-up urgency from ranked prediction probabilities."""
+def classify_risk(ranked, quality=None, ood_metrics=None):
+    """Assess clinical follow-up urgency, photo-quality readability, and OOD abstention."""
     top1 = ranked[0]
     top2 = ranked[1] if len(ranked) > 1 else ("", 0.0)
     top3_names = [n for n, _ in ranked[:3]]
@@ -2269,6 +2337,37 @@ def classify_risk(ranked):
         n for n, s in ranked
         if n in HIGH_RISK_CLASSES and (n in top3_names or s >= 0.15)
     ]
+
+    poor_photo = bool(quality and quality.get("status") == "poor")
+    high_entropy_ood = bool(
+        ood_metrics
+        and ood_metrics.get("entropy", 0.0) >= 0.89
+        and top1[1] < 0.35
+    )
+    ood_uncertain = poor_photo or high_entropy_ood
+    if poor_photo:
+        ood_reason = (quality.get("warnings") or ["Skin photo failed quality checks (blur/lighting)."])[0]
+        return {
+            "tier": "moderate",
+            "label": "Uncertain — Retake Clear Skin Photo",
+            "reason": f"Image quality is unsuitable for reliable skin disease triage: {ood_reason}",
+            "malignant_in_top3": False,
+            "oodUncertain": True,
+            "oodReason": ood_reason,
+        }
+    if high_entropy_ood:
+        ood_reason = (
+            "Outside the 9 known skin classes or unclear skin pattern (healthy skin, unlisted rash, or non-skin object)."
+        )
+        return {
+            "tier": "moderate",
+            "label": "Uncertain — Outside 9 Trained Skin Conditions",
+            "reason": ood_reason,
+            "malignant_in_top3": False,
+            "oodUncertain": True,
+            "oodReason": ood_reason,
+        }
+
     if malignant_hits:
         return {
             "tier": "high",
@@ -2278,6 +2377,8 @@ def classify_risk(ranked):
                 "appeared in the top 3 predictions or at >= 15% probability."
             ),
             "malignant_in_top3": malignant_in_top3,
+            "oodUncertain": False,
+            "oodReason": "",
         }
     if top1[1] < 0.70 or (top1[1] - top2[1]) < 0.20:
         return {
@@ -2288,6 +2389,8 @@ def classify_risk(ranked):
                 f"runner-up ({top1[1] - top2[1]:.0%}) is below the high-confidence threshold."
             ),
             "malignant_in_top3": malignant_in_top3,
+            "oodUncertain": False,
+            "oodReason": "",
         }
     return {
         "tier": "low",
@@ -2297,6 +2400,8 @@ def classify_risk(ranked):
             "high-risk class in the top predictions."
         ),
         "malignant_in_top3": malignant_in_top3,
+        "oodUncertain": False,
+        "oodReason": "",
     }
 
 
@@ -2313,13 +2418,25 @@ def predict():
     except Exception:
         return jsonify(error="That file could not be read as a picture."), 400
 
-    scores, shown, heat = analyse(image)
+    scores, shown, heat, ood_metrics, quality = analyse(image)
     ranked = sorted(zip(CLASSES, scores), key=lambda pair: -pair[1])
-    risk = classify_risk(ranked)
-    return jsonify(shown=shown, heat=heat, risk=risk, results=[
-        {"name": n, "score": v, "info": INFO.get(n, ""),
-         "precautions": PRECAUTIONS.get(n, [])} for n, v in ranked
-    ])
+    risk = classify_risk(ranked, quality=quality, ood_metrics=ood_metrics)
+    ood_payload = {
+        **ood_metrics,
+        "uncertain": bool(risk.get("oodUncertain", False)),
+        "reason": str(risk.get("oodReason") or ""),
+    }
+    return jsonify(
+        shown=shown,
+        heat=heat,
+        risk=risk,
+        quality=quality,
+        ood=ood_payload,
+        results=[
+            {"name": n, "score": v, "info": INFO.get(n, ""),
+             "precautions": PRECAUTIONS.get(n, [])} for n, v in ranked
+        ],
+    )
 
 
 HEADERS = {"User-Agent": "DermaAI-Clinical-Finder/1.0"}
@@ -2907,6 +3024,39 @@ def vault_delete_prescription(rx_id):
         return jsonify(ok=True)
     except Exception:
         return jsonify(error="Could not delete prescription."), 500
+
+
+@app.post("/api/vault/send-followup-reminder")
+def vault_send_followup_reminder():
+    try:
+        uid, claims = _require_vault_user()
+    except ValueError as err:
+        return jsonify(error=str(err)), 401
+    email = str(claims.get("email") or "").strip()
+    if "@" not in email or claims.get("email_verified") is False:
+        return jsonify(error="A verified email address is required to send reminders."), 400
+    body = request.get_json(silent=True) or {}
+    follow_up_date = str(body.get("followUpDate") or "").strip()[:30]
+    follow_up_time = str(body.get("followUpTime") or "10:00").strip()[:15]
+    doctor_name = str(body.get("doctorName") or "Dermatologist").strip()[:100]
+    clinic_name = str(body.get("clinicName") or "").strip()[:120]
+    if not follow_up_date:
+        return jsonify(error="Follow-up date is required."), 400
+    try:
+        origin = request.host_url.rstrip("/")
+        neon_vault.send_followup_reminder_email(
+            to_email=email,
+            doctor_name=doctor_name,
+            clinic_name=clinic_name,
+            follow_up_date=follow_up_date,
+            follow_up_time=follow_up_time,
+            app_origin=origin,
+        )
+        return jsonify(ok=True)
+    except (ValueError, RuntimeError) as err:
+        return jsonify(error=str(err)), 400
+    except Exception:
+        return jsonify(error="Could not send follow-up reminder email."), 500
 
 
 @app.get("/api/vault/doctors")

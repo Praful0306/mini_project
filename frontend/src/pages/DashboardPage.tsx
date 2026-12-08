@@ -30,7 +30,7 @@ import {
   RiskConfidenceRing,
   SpotlightCard,
 } from '@/components/motion/ReactBitsCards'
-import { CenterCropCamera } from '@/components/scan/CenterCropCamera'
+import { CenterCropCamera, type SkinPhotoQualityResult } from '@/components/scan/CenterCropCamera'
 import { GradCamCompare } from '@/components/scan/GradCamCompare'
 import { Badge, Button, Card, Input } from '@/components/ui/primitives'
 import { getDiseaseTranslation, TRANSLATIONS } from '@/data/translations'
@@ -110,6 +110,11 @@ export function DashboardPage({
   const [capturedSpot, setCapturedSpot] = React.useState('')
   const [capturedTriggers, setCapturedTriggers] = React.useState<string[]>([])
   const [scannedAtLabel, setScannedAtLabel] = React.useState('')
+  const [photoQuality, setPhotoQuality] = React.useState<SkinPhotoQualityResult>({
+    status: 'idle',
+    issues: [],
+  })
+  const [allowPoorOverride, setAllowPoorOverride] = React.useState(false)
 
   // Staggered GSAP entrance for KPI cards and evenly split panels
   React.useEffect(() => {
@@ -159,6 +164,7 @@ export function DashboardPage({
     setPreviewUrl(nextUrl)
     setAnalyzeError('')
     setSavedNotice(false)
+    setAllowPoorOverride(false)
   }
 
   const handleClearFile = () => {
@@ -168,6 +174,8 @@ export function DashboardPage({
     setSelectedFile(null)
     setPreviewUrl('')
     setAnalyzeError('')
+    setAllowPoorOverride(false)
+    setPhotoQuality({ status: 'idle', issues: [] })
   }
 
   const toggleFlag = (key: RedFlagKey) => {
@@ -498,6 +506,7 @@ export function DashboardPage({
               previewUrl={previewUrl}
               onSelectFile={handleSelectFile}
               onClear={handleClearFile}
+              onQualityChange={setPhotoQuality}
             />
 
             {/* Optional Body Spot & Flare Trigger Chips (Zero Clutter) */}
@@ -584,10 +593,34 @@ export function DashboardPage({
           </div>
 
           <div className="space-y-2 pt-1">
+            {photoQuality.status === 'poor' && !allowPoorOverride && (
+              <div
+                data-testid="poor-quality-gate"
+                className="rounded-xl border border-red-300 bg-red-50/90 p-3 text-xs text-red-900 space-y-2 dark:border-red-400/40 dark:bg-red-950/60 dark:text-red-100"
+              >
+                <p className="font-semibold">
+                  Skin photo quality is too low for safe disease screening. Retake in bright, even light first.
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  <Button type="button" size="sm" variant="destructive" onClick={handleClearFile}>
+                    Retake Clear Photo
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => setAllowPoorOverride(true)}
+                  >
+                    Run Scan Anyway
+                  </Button>
+                </div>
+              </div>
+            )}
+
             <Button
               type="button"
               size="lg"
-              disabled={!selectedFile || analyzing}
+              disabled={!selectedFile || analyzing || (photoQuality.status === 'poor' && !allowPoorOverride)}
               onClick={handleAnalyze}
               className="w-full"
             >
@@ -744,22 +777,34 @@ export function DashboardPage({
                     </div>
                     <div className="space-y-1">
                       <h3 className="text-base font-bold">
-                        {effectiveTier === 'high'
-                          ? t.riskHighTitle
-                          : effectiveTier === 'moderate'
-                            ? t.riskModerateTitle
-                            : t.riskLowTitle}
+                        {result.risk.oodUncertain
+                          ? result.risk.label
+                          : effectiveTier === 'high'
+                            ? t.riskHighTitle
+                            : effectiveTier === 'moderate'
+                              ? t.riskModerateTitle
+                              : t.riskLowTitle}
                       </h3>
                       <p className="text-xs leading-relaxed opacity-90">
-                        {effectiveTier === 'high'
-                          ? t.riskHighSub
-                          : effectiveTier === 'moderate'
-                            ? t.riskModerateSub
-                            : t.riskLowSub}
+                        {result.risk.oodUncertain && result.risk.oodReason
+                          ? result.risk.oodReason
+                          : effectiveTier === 'high'
+                            ? t.riskHighSub
+                            : effectiveTier === 'moderate'
+                              ? t.riskModerateSub
+                              : t.riskLowSub}
                       </p>
                       <p className="inline-block rounded-lg border border-current/20 bg-black/10 px-2 py-0.5 font-mono text-[11px] font-semibold">
                         {getUrgencyWindowLabel(effectiveTier)}
                       </p>
+                      {result.risk.oodUncertain && (
+                        <p
+                          data-testid="ood-uncertain-banner"
+                          className="mt-1.5 rounded-lg border border-amber-400/50 bg-amber-500/20 px-2.5 py-1.5 text-xs font-semibold text-amber-950 dark:text-amber-100"
+                        >
+                          Abstention Active: Do not rely on individual percentage scores below — retake a crisp skin spot photo or consult a dermatologist.
+                        </p>
+                      )}
                       {capturedRedFlags.length > 0 && (
                         <p className="mt-1.5 rounded-lg bg-red-100 px-2.5 py-1 text-xs font-semibold text-red-900 dark:bg-red-500/25 dark:border dark:border-red-400/35 dark:text-red-100">
                           {t.riskEscalatedByRedFlags} ({capturedRedFlags.join(' · ')})

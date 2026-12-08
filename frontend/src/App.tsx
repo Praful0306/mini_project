@@ -387,6 +387,7 @@ export function App() {
               }
               initialCompareOpen={compareNonce > 0}
               onBackDashboard={() => setActiveTab('dashboard')}
+              onOpenDoctors={() => setActiveTab('doctors')}
             />
           )}
 

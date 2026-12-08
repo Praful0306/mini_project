@@ -19,11 +19,31 @@ export interface PredictClassScore {
   precautions: string[]
 }
 
+export interface PhotoQualityAssessment {
+  score: number
+  status: 'good' | 'warn' | 'poor'
+  blurVar?: number
+  brightness?: number
+  contrast?: number
+  glarePct?: number
+  warnings: string[]
+}
+
+export interface OodAssessment {
+  uncertain: boolean
+  reason?: string
+  entropy: number
+  energy: number
+  maxProb: number
+}
+
 export interface RiskSummary {
   tier: RiskTier
   label: string
   reason: string
   malignant_in_top3: boolean
+  oodUncertain?: boolean
+  oodReason?: string
 }
 
 export interface PredictResponse {
@@ -31,6 +51,8 @@ export interface PredictResponse {
   heat: string
   results: PredictClassScore[]
   risk: RiskSummary
+  quality?: PhotoQualityAssessment
+  ood?: OodAssessment
 }
 
 export interface HospitalPlace {
