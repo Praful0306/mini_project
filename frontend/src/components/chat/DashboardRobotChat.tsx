@@ -45,6 +45,7 @@ export interface DashboardRobotChatProps {
   scans: ScanRecord[]
   prescriptions: PrescriptionRecord[]
   savedDoctors: SavedDoctorRecord[]
+  isAdmin?: boolean
   settingsVersion?: number
   onNavigateTab: (tab: NavTab) => void
   onSearchDermatologists: (city: string, radiusKm: number) => void
@@ -103,6 +104,7 @@ export function DashboardRobotChat({
   scans,
   prescriptions,
   savedDoctors,
+  isAdmin = false,
   settingsVersion = 0,
   onNavigateTab,
   onSearchDermatologists,
@@ -156,8 +158,10 @@ export function DashboardRobotChat({
   const buildSanitizedContext = () => {
     const upcoming = getUpcomingAppointments(prescriptions)
     const latest = scans[0]
+    const canOpenSettings = Boolean(isAdmin) && !user?.isDemo
     return {
       signedIn: Boolean(user),
+      isAdmin: canOpenSettings,
       activeTab,
       lang,
       theme,
@@ -241,6 +245,9 @@ export function DashboardRobotChat({
       return
     }
     if (act.type === 'navigate') {
+      if (act.tab === 'settings' && (!isAdmin || user.isDemo)) {
+        return
+      }
       onNavigateTab(act.tab)
       return
     }
@@ -302,13 +309,16 @@ export function DashboardRobotChat({
       })
 
       const botId = `a-${Date.now()}`
+      const canOpenSettings = Boolean(isAdmin) && !user?.isDemo
       const defaultKeyActions: AssistantAction[] = res.requiresKey
-        ? user
+        ? canOpenSettings
           ? [{ type: 'navigate', tab: 'settings', label: 'Add Groq API Key (Settings)' }]
-          : [
-              { type: 'open_auth', label: 'Sign In to Add Groq Key' },
-              { type: 'enter_preview', label: 'Enter Guest Preview' },
-            ]
+          : user
+            ? []
+            : [
+                { type: 'open_auth', label: 'Sign In' },
+                { type: 'enter_preview', label: 'Enter Guest Preview' },
+              ]
         : []
       const botActions =
         res.actions && res.actions.length > 0 ? res.actions : defaultKeyActions
@@ -434,12 +444,14 @@ export function DashboardRobotChat({
               <div className="flex items-center gap-1.5">
                 <KeyRound className="h-3.5 w-3.5 shrink-0 text-amber-500" />
                 <span>
-                  {user
+                  {isAdmin && !user?.isDemo
                     ? 'Add your Groq API Key in Settings before running AI actions.'
-                    : 'Sign in & add your Groq API key (or wait for Admin shared key).'}
+                    : user
+                      ? 'DermaAI Assistant awaits Admin Shared Groq Key activation.'
+                      : 'Sign in or wait for Admin to enable the Shared Groq API Key.'}
                 </span>
               </div>
-              {user ? (
+              {isAdmin && !user?.isDemo ? (
                 <button
                   type="button"
                   onClick={() => onNavigateTab('settings')}
@@ -447,7 +459,7 @@ export function DashboardRobotChat({
                 >
                   Settings
                 </button>
-              ) : (
+              ) : !user ? (
                 <button
                   type="button"
                   onClick={() => {
@@ -458,7 +470,7 @@ export function DashboardRobotChat({
                 >
                   Sign In
                 </button>
-              )}
+              ) : null}
             </div>
           )}
 

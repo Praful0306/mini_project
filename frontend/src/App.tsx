@@ -11,6 +11,7 @@ import {
   listPrescriptions,
   listSavedDoctors,
   listScans,
+  loadUserSettings,
 } from '@/lib/vaultStore'
 import { AuthActionPage } from '@/pages/AuthActionPage'
 import { CalendarPage } from '@/pages/CalendarPage'
@@ -106,6 +107,9 @@ export function App() {
   const [scans, setScans] = useState<ScanRecord[]>([])
   const [prescriptions, setPrescriptions] = useState<PrescriptionRecord[]>([])
   const [savedDoctors, setSavedDoctors] = useState<SavedDoctorRecord[]>([])
+  const [adminUid, setAdminUid] = useState<string | null>(null)
+  const isAdmin = Boolean(user && !user.isDemo && adminUid === user.uid)
+  const effectiveTab: NavTab = activeTab === 'settings' && !isAdmin ? 'dashboard' : activeTab
 
   const handleLangChange = (next: LangCode) => {
     setLang(next)
@@ -135,15 +139,17 @@ export function App() {
 
     const hydrateVault = async () => {
       await ensureUserProfile(user).catch(() => {})
-      const [loadedScans, loadedRx, loadedDocs] = await Promise.all([
+      const [loadedScans, loadedRx, loadedDocs, loadedSettings] = await Promise.all([
         listScans(user).catch(() => [] as ScanRecord[]),
         listPrescriptions(user).catch(() => [] as PrescriptionRecord[]),
         listSavedDoctors(user).catch(() => [] as SavedDoctorRecord[]),
+        user.isDemo ? Promise.resolve(null) : loadUserSettings(user).catch(() => null),
       ])
       if (cancelled) return
       setScans(loadedScans)
       setPrescriptions(loadedRx)
       setSavedDoctors(loadedDocs)
+      setAdminUid(!user.isDemo && loadedSettings?.isAdmin ? user.uid : null)
     }
 
     hydrateVault()
@@ -155,6 +161,7 @@ export function App() {
   const handleSignOut = async () => {
     await signOutUser().catch(() => {})
     setUser(null)
+    setAdminUid(null)
     setViewingHome(false)
     setScans([])
     setPrescriptions([])
@@ -193,15 +200,17 @@ export function App() {
       open={robotOpen}
       onOpenChange={setRobotOpen}
       user={user}
-      activeTab={activeTab}
+      activeTab={effectiveTab}
       lang={lang}
       theme={theme}
       scans={scans}
       prescriptions={prescriptions}
       savedDoctors={savedDoctors}
+      isAdmin={isAdmin}
       settingsVersion={settingsVersion}
       onNavigateTab={(tab) => {
         if (!user) return
+        if (tab === 'settings' && (!isAdmin || user.isDemo)) return
         setViewingHome(false)
         setActiveTab(tab)
       }}
@@ -321,8 +330,15 @@ export function App() {
     <>
       <AppShell
         user={user}
-        activeTab={activeTab}
-        onTabChange={setActiveTab}
+        isAdmin={isAdmin}
+        activeTab={effectiveTab}
+        onTabChange={(tab) => {
+          if (tab === 'settings' && !isAdmin) {
+            setActiveTab('dashboard')
+            return
+          }
+          setActiveTab(tab)
+        }}
         lang={lang}
         onLangChange={handleLangChange}
         theme={theme}
@@ -332,8 +348,8 @@ export function App() {
         rxCount={prescriptions.length}
         upcomingCount={getUpcomingAppointments(prescriptions).length}
       >
-        <MotionSection sectionKey={activeTab}>
-          {activeTab === 'dashboard' && (
+        <MotionSection sectionKey={effectiveTab}>
+          {effectiveTab === 'dashboard' && (
             <DashboardPage
               user={user}
               lang={lang}
@@ -354,7 +370,7 @@ export function App() {
             />
           )}
 
-          {activeTab === 'doctors' && (
+          {effectiveTab === 'doctors' && (
             <DermatologistPage
               user={user}
               lang={lang}
@@ -370,7 +386,7 @@ export function App() {
             />
           )}
 
-          {activeTab === 'history' && (
+          {effectiveTab === 'history' && (
             <HistoryVaultPage
               key={`history-${compareNonce}`}
               user={user}
@@ -391,7 +407,7 @@ export function App() {
             />
           )}
 
-          {activeTab === 'calendar' && (
+          {effectiveTab === 'calendar' && (
             <CalendarPage
               user={user}
               lang={lang}
@@ -410,14 +426,14 @@ export function App() {
             />
           )}
 
-          {activeTab === 'model' && (
+          {effectiveTab === 'model' && (
             <ModelInfoPage
               lang={lang}
               onBackDashboard={() => setActiveTab('dashboard')}
             />
           )}
 
-          {activeTab === 'settings' && (
+          {effectiveTab === 'settings' && isAdmin && (
             <SettingsPage
               user={user}
               lang={lang}

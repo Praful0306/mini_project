@@ -232,48 +232,17 @@ export async function removeSavedDoctor(user: AppUser, id: string): Promise<void
   await apiFetch(`/api/vault/doctors/${encodeURIComponent(id)}`, { method: 'DELETE' })
 }
 
-interface DemoStoredSettings {
-  fullName: string
-  phone: string
-  email: string
-  groqApiKey: string
-  extraKeys: Record<string, string>
-  updatedAt: string
-}
-
-function maskLocalSecret(raw: string): string {
-  const clean = (raw || '').trim()
-  if (!clean) return ''
-  if (clean.length <= 8) return '••••'
-  const prefix = clean.startsWith('gsk_') || clean.startsWith('sk-') || clean.startsWith('hf_') ? clean.slice(0, 4) : ''
-  return `${prefix}••••${clean.slice(-4)}`
-}
-
-function readDemoSettings(uid: string): DemoStoredSettings {
-  try {
-    const raw = localStorage.getItem(`dermaai:${uid}:settings`)
-    if (raw) {
-      return JSON.parse(raw) as DemoStoredSettings
-    }
-  } catch {
-    // Ignore storage read error
-  }
-  return { fullName: '', phone: '', email: '', groqApiKey: '', extraKeys: {}, updatedAt: '' }
-}
-
 export async function loadUserSettings(user: AppUser): Promise<UserSettingsState> {
   if (user.isDemo) {
-    const d = readDemoSettings(user.uid)
     return {
-      fullName: d.fullName || '',
-      phone: d.phone || '',
-      email: d.email || '',
-      hasGroqKey: Boolean(d.groqApiKey),
-      groqKeyMask: maskLocalSecret(d.groqApiKey),
-      extraKeys: Object.entries(d.extraKeys || {})
-        .filter(([, v]) => Boolean(v))
-        .map(([label, v]) => ({ label, hasKey: true, mask: maskLocalSecret(v) })),
-      updatedAt: d.updatedAt || '',
+      fullName: '',
+      phone: '',
+      email: '',
+      hasGroqKey: false,
+      groqKeyMask: '',
+      extraKeys: [],
+      updatedAt: '',
+      isAdmin: false,
     }
   }
   const res = await apiFetch<{ settings: UserSettingsState }>('/api/settings')
@@ -285,36 +254,7 @@ export async function saveUserSettings(
   input: UserSettingsUpdateInput,
 ): Promise<UserSettingsState> {
   if (user.isDemo) {
-    const existing = readDemoSettings(user.uid)
-    const nextExtra = { ...(existing.extraKeys || {}) }
-    if (input.extraApiKeys) {
-      for (const item of input.extraApiKeys) {
-        const cleanLabel = item.label.trim().slice(0, 60)
-        if (!cleanLabel) continue
-        if (item.clear) {
-          delete nextExtra[cleanLabel]
-        } else if (item.value && item.value.trim()) {
-          nextExtra[cleanLabel] = item.value.trim().slice(0, 300)
-        }
-      }
-    }
-    const nextGroq = input.clearGroqKey
-      ? ''
-      : input.groqApiKey?.trim() || existing.groqApiKey || ''
-    const next: DemoStoredSettings = {
-      fullName: input.fullName.trim().slice(0, 120),
-      phone: input.phone.trim().slice(0, 40),
-      email: input.email.trim().slice(0, 160),
-      groqApiKey: nextGroq,
-      extraKeys: nextExtra,
-      updatedAt: new Date().toISOString(),
-    }
-    try {
-      localStorage.setItem(`dermaai:${user.uid}:settings`, JSON.stringify(next))
-    } catch {
-      // Ignore storage quota errors
-    }
-    return loadUserSettings(user)
+    throw new Error('Settings & API Vault is restricted to authorized Admin accounts.')
   }
 
   const res = await apiFetch<{ settings: UserSettingsState }>('/api/settings', {
@@ -346,23 +286,15 @@ export async function getAssistantStatus(user: AppUser | null): Promise<Assistan
       return { aiReady: false, sharedAiAvailable: false, keySource: 'none' }
     }
   }
-  const demoHasKey = Boolean(user?.isDemo && readDemoSettings(user.uid).groqApiKey.trim())
   try {
     const res = await fetch('/api/assistant/status')
     if (res.ok) {
-      const data = (await res.json()) as AssistantStatusResponse
-      if (data.aiReady) return data
-      if (demoHasKey) {
-        return { aiReady: true, sharedAiAvailable: data.sharedAiAvailable, keySource: 'user' }
-      }
-      return data
+      return (await res.json()) as AssistantStatusResponse
     }
   } catch {
     // Ignore transient status probe error
   }
-  return demoHasKey
-    ? { aiReady: true, sharedAiAvailable: false, keySource: 'user' }
-    : { aiReady: false, sharedAiAvailable: false, keySource: 'none' }
+  return { aiReady: false, sharedAiAvailable: false, keySource: 'none' }
 }
 
 export async function sendAssistantChat(
@@ -374,14 +306,10 @@ export async function sendAssistantChat(
   },
 ): Promise<AssistantChatResponse> {
   if (!user || user.isDemo) {
-    const demoKey = user ? readDemoSettings(user.uid).groqApiKey : ''
     const res = await fetch('/api/assistant/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        ...payload,
-        ...(demoKey ? { clientGroqKey: demoKey } : {}),
-      }),
+      body: JSON.stringify(payload),
     })
     const data = (await res.json()) as AssistantChatResponse & { error?: string }
     if (!res.ok) {

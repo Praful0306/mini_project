@@ -217,9 +217,14 @@ export function SettingsPage({
               </Button>
             </div>
           )}
-          <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.16em] text-teal-700 dark:text-teal-300">
-            06 · Profile &amp; API Key Vault
-          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.16em] text-teal-700 dark:text-teal-300">
+              06 · Profile &amp; API Key Vault
+            </p>
+            <Badge variant="moderate" className="text-[10px] px-2 py-0.5">
+              Admin Only
+            </Badge>
+          </div>
           <h2 className="text-lg font-bold tracking-tight text-slate-900 dark:text-white sm:text-xl">
             Patient Settings, Profile &amp; AI Assistant Keys
           </h2>
@@ -239,6 +244,29 @@ export function SettingsPage({
       {loading ? (
         <Card className="py-10 text-center text-sm text-slate-500 dark:text-slate-400">
           Loading private settings...
+        </Card>
+      ) : user.isDemo || !settingsState?.isAdmin ? (
+        <Card
+          data-testid="admin-only-guard"
+          className="space-y-3 border border-amber-500/30 bg-amber-500/8 py-8 text-center"
+        >
+          <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-2xl bg-amber-500/15 text-amber-500">
+            <Lock className="h-5 w-5" />
+          </div>
+          <h3 className="text-base font-bold text-slate-900 dark:text-white">
+            Administrator Access Required
+          </h3>
+          <p className="mx-auto max-w-md text-xs text-slate-600 dark:text-slate-300">
+            Page 06 (Settings &amp; API Vault) is restricted strictly to authorized Admin accounts.
+          </p>
+          {onBackDashboard && (
+            <div className="pt-1">
+              <Button type="button" size="sm" onClick={onBackDashboard}>
+                <ArrowLeft className="h-3.5 w-3.5" />
+                <span>Return to Dashboard</span>
+              </Button>
+            </div>
+          )}
         </Card>
       ) : (
         <form onSubmit={handleSave} className="space-y-6">

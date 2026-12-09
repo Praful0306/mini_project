@@ -991,12 +991,12 @@ def save_admin_groq_config(
 def get_user_settings_public(uid: str, claims: dict | None = None) -> dict:
     admin_flag = is_admin_claims(claims)
     platform_status = get_platform_ai_status(include_admin_mask=admin_flag)
-    if not DATABASE_URL:
+    if not admin_flag or not DATABASE_URL:
         return {
             "fullName": "",
             "phone": "",
             "email": "",
-            "hasGroqKey": bool(GROQ_API_KEY),
+            "hasGroqKey": bool(platform_status["sharedAiAvailable"]) if admin_flag else False,
             "groqKeyMask": "",
             "extraKeys": [],
             "updatedAt": "",

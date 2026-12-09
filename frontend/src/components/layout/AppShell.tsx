@@ -22,6 +22,7 @@ import type { AppUser, LangCode, NavTab } from '@/types/app'
 
 interface AppShellProps {
   user: AppUser
+  isAdmin?: boolean
   activeTab: NavTab
   onTabChange: (tab: NavTab) => void
   lang: LangCode
@@ -123,6 +124,7 @@ function getInitials(name: string): string {
 
 export function AppShell({
   user,
+  isAdmin = false,
   activeTab,
   onTabChange,
   lang,
@@ -197,6 +199,8 @@ export function AppShell({
     }
   }
 
+  const canAccessSettings = Boolean(isAdmin) && !user.isDemo
+
   const navItems: {
     id: NavTab
     step: string
@@ -209,7 +213,9 @@ export function AppShell({
     { id: 'history', step: '03', label: copy.history, icon: FolderHeart, badge: rxCount },
     { id: 'calendar', step: '04', label: copy.calendar, icon: CalendarClock, badge: upcomingCount },
     { id: 'model', step: '05', label: copy.model, icon: Cpu },
-    { id: 'settings', step: '06', label: copy.settings, icon: Settings },
+    ...(canAccessSettings
+      ? [{ id: 'settings' as NavTab, step: '06', label: copy.settings, icon: Settings }]
+      : []),
   ]
 
   const activeNav = navItems.find((item) => item.id === activeTab) ?? navItems[0]

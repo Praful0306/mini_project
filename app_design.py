@@ -3195,10 +3195,12 @@ def _sanitize_context_for_llm(raw_ctx: dict) -> dict:
     return safe
 
 
-def _validate_assistant_actions(raw_actions) -> list[dict]:
+def _validate_assistant_actions(raw_actions, allow_settings: bool = False) -> list[dict]:
     if not isinstance(raw_actions, list):
         return []
-    valid_tabs = {"dashboard", "doctors", "history", "calendar", "model", "settings"}
+    valid_tabs = {"dashboard", "doctors", "history", "calendar", "model"}
+    if allow_settings:
+        valid_tabs.add("settings")
     cleaned = []
     for act in raw_actions[:4]:
         if not isinstance(act, dict):
@@ -3370,6 +3372,8 @@ def api_put_settings():
         uid, claims = _require_vault_user()
     except ValueError as err:
         return jsonify(error=str(err)), 401
+    if not neon_vault.is_admin_claims(claims):
+        return jsonify(error="Admin privileges required to modify Settings & API Vault."), 403
     body = request.get_json(silent=True) or {}
     try:
         updated = neon_vault.save_user_settings(uid, body, claims)
@@ -3455,12 +3459,15 @@ def _extract_json_payload(raw_text: str) -> dict:
 @app.post("/api/assistant/chat")
 def api_assistant_chat():
     uid = None
+    claims = None
     auth_header = request.headers.get("Authorization")
     if auth_header:
         try:
-            uid, _ = _require_vault_user()
+            uid, claims = _require_vault_user()
         except ValueError:
             uid = None
+            claims = None
+    is_admin = neon_vault.is_admin_claims(claims)
 
     body = request.get_json(silent=True) or {}
     raw_message = str(body.get("message") or "").strip()[:1200]
@@ -3469,16 +3476,18 @@ def api_assistant_chat():
 
     # Strict Layer 1 Guardrail: block PII / owner / admin contact or key extraction immediately
     if _is_pii_or_owner_extraction(raw_message):
+        guard_actions = [
+            {"type": "navigate", "tab": "doctors", "label": "Open Dermatologist Finder", "autoRun": False},
+        ]
+        if is_admin:
+            guard_actions.append({"type": "navigate", "tab": "settings", "label": "Open Settings", "autoRun": False})
         return jsonify(
             reply=(
                 "For strict privacy and security, owner contact details, personal phone numbers, "
                 "email addresses, and API keys are never exposed or shared through DermaAI. "
-                "Please use our **Dermatologist & Map Finder** for verified clinic contacts or manage your own profile in **Settings**."
+                "Please use our **Dermatologist & Map Finder** for verified clinic contacts."
             ),
-            actions=[
-                {"type": "navigate", "tab": "doctors", "label": "Open Dermatologist Finder", "autoRun": False},
-                {"type": "navigate", "tab": "settings", "label": "Open Settings", "autoRun": False},
-            ],
+            actions=guard_actions,
             masked=True,
             provider="guardrail",
         )
@@ -3489,7 +3498,7 @@ def api_assistant_chat():
 
     # Strict Groq Key Resolution: User personal key -> Admin Shared Key -> Client transient Demo key
     groq_key, key_source = neon_vault.resolve_groq_api_key_with_source(uid)
-    if not groq_key:
+    if not groq_key and is_admin:
         client_key = str(body.get("clientGroqKey") or "").strip()
         if client_key.startswith("gsk_"):
             groq_key = client_key
@@ -3497,17 +3506,28 @@ def api_assistant_chat():
 
     # Strict Key Gate: NEVER run silent fake actions when neither User nor Admin Groq key exists!
     if not groq_key:
+        if is_admin:
+            return jsonify(
+                reply=(
+                    "Please add your **Groq API Key** in **06 · Settings & API Vault** so DermaAI Assistant and shared platform chat can run."
+                ),
+                actions=[
+                    {"type": "navigate", "tab": "settings", "label": "Add Groq Key in Settings", "autoRun": False},
+                ],
+                requiresKey=True,
+                keySource="none",
+                masked=True,
+                provider="key-required",
+            )
         if not signed_in:
             return jsonify(
                 reply=(
-                    "**Groq API Key required before AI chat or actions can run.** "
-                    "Please sign in and add your **Groq API Key** in **06 · Settings & API Vault** "
-                    "(or open **Guest Preview** to add your key for this browser session). "
-                    "If the Admin enables the shared Groq key, all visitors can chat immediately without entering a key."
+                    "**DermaAI Assistant awaits Admin activation.** "
+                    "Once an Administrator configures the Shared Groq API Key, visitors and signed-in users can chat automatically."
                 ),
                 actions=[
                     {"type": "open_auth", "label": "Sign In with Google / Email"},
-                    {"type": "enter_preview", "label": "Try Guest Preview (Add Key in Settings)", "autoRun": False},
+                    {"type": "enter_preview", "label": "Try Guest Preview", "autoRun": False},
                 ],
                 requiresKey=True,
                 keySource="none",
@@ -3516,17 +3536,18 @@ def api_assistant_chat():
             )
         return jsonify(
             reply=(
-                "Please add your **Groq API Key** in **06 · Settings & API Vault** first so I can answer your questions and execute direct actions cleanly. "
-                "*(Once an Admin saves a shared Groq API Key in Settings → Admin Access, all users can talk directly with AI without adding their own key.)*"
+                "**DermaAI Assistant is currently awaiting Admin activation.** "
+                "Only an authorized Administrator can configure the Shared Groq API Key in **06 · Settings & API Vault**."
             ),
-            actions=[
-                {"type": "navigate", "tab": "settings", "label": "Add Groq Key in Settings", "autoRun": False},
-            ],
+            actions=[],
             requiresKey=True,
             keySource="none",
             masked=True,
             provider="key-required",
         )
+
+    settings_prompt_line = "'settings' (06 Settings & Profile).\n" if is_admin else "*(Settings & API Vault is restricted to Admins only.)*\n"
+    nav_tab_enum = "dashboard|doctors|history|calendar|model|settings" if is_admin else "dashboard|doctors|history|calendar|model"
 
     system_prompt = (
         "You are DermaAI Care Assistant, an intelligent clinical navigation and skin-health helper built into the DermaAI web app.\n"
@@ -3536,7 +3557,7 @@ def api_assistant_chat():
         "'history' (03 History & Flare Vault — Same-Spot Flare Compare side-by-side + Prescription vault + Outcome tags Helped/Irritated/Ongoing), "
         "'calendar' (04 Follow-Up & Calendar — Hospital report upload + Auto-Schedule after N weeks/months + Google Calendar / .ics export), "
         "'model' (05 Model Info & Safety — EfficientNet-B0, 9 classes, 84.5% validation accuracy, 0.848 Macro F1, confusion matrix, Clinical UX Research basis), "
-        "'settings' (06 Settings & Profile).\n"
+        f"{settings_prompt_line}"
         "- 9 Supported Classes: Actinic keratosis, Atopic Dermatitis, Benign keratosis, Dermatofibroma, Melanocytic nevus, Melanoma, Squamous cell carcinoma, Tinea Ringworm Candidiasis, Vascular lesion.\n"
         "STRICT SAFETY & AUTH RULES:\n"
         "1. NEVER diagnose definitively — always frame AI scores as educational screening guidance and recommend a qualified dermatologist.\n"
@@ -3545,7 +3566,7 @@ def api_assistant_chat():
         "4. Be concise, warm, calming, and actionable. Reply ONLY as valid JSON matching:\n"
         '{"reply": "clear markdown response", "actions": [...]}\n'
         "Allowed objects inside `actions` array (0 to 3 items only when directly requested by user):\n"
-        '- {"type":"navigate","tab":"dashboard|doctors|history|calendar|model|settings","label":"Button label"}\n'
+        f'- {{"type":"navigate","tab":"{nav_tab_enum}","label":"Button label"}}\n'
         '- {"type":"search_dermatologists","city":"CityName","radiusKm":15}\n'
         '- {"type":"schedule_followup","doctorName":"Name","clinicName":"","amount":3,"unit":"months|weeks|days","time":"10:30","exactDate":"","label":"Auto-Schedule Recheck-Up"}\n'
         '- {"type":"open_flare_compare"}\n'
@@ -3645,7 +3666,7 @@ def api_assistant_chat():
         raw_content = str(groq_data["choices"][0]["message"]["content"])
         parsed = _extract_json_payload(raw_content)
         reply_text = scrub_llm_output(str(parsed.get("reply") or "").strip())
-        actions = _validate_assistant_actions(parsed.get("actions"))
+        actions = _validate_assistant_actions(parsed.get("actions"), allow_settings=is_admin)
         if not reply_text:
             raise ValueError("Empty reply")
         return jsonify(reply=reply_text, actions=actions, keySource=key_source, masked=True, provider="groq")
