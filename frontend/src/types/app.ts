@@ -135,6 +135,10 @@ export interface PrescriptionRecord {
   outcome?: PrescriptionOutcome
   notes?: string
   scanId?: string
+  reportName?: string
+  reportUrl?: string
+  reportDataUrl?: string
+  reportMime?: string
   createdAt: string
 }
 

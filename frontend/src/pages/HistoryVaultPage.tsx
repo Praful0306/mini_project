@@ -8,6 +8,7 @@ import {
   Columns2,
   Download,
   ExternalLink,
+  Eye,
   FileText,
   History,
   Layers,
@@ -22,6 +23,7 @@ import {
   UserCheck,
   X,
 } from 'lucide-react'
+import { HospitalReportModal } from '@/components/calendar/HospitalReportModal'
 import {
   RecheckAutoScheduler,
   type RecheckMode,
@@ -33,6 +35,11 @@ import {
   buildGoogleCalendarUrl,
   downloadCalendarIcs,
 } from '@/lib/calendar'
+import {
+  downloadReportFile,
+  extractLegacyReportName,
+  readReportFileAsDataUrl,
+} from '@/lib/reportFile'
 import {
   removePrescription,
   removeScan,
@@ -124,6 +131,12 @@ export function HistoryVaultPage({
   const [recheckMode, setRecheckMode] = React.useState<RecheckMode>('offset')
   const [reportFileName, setReportFileName] = React.useState('')
   const [reportPreviewUrl, setReportPreviewUrl] = React.useState('')
+  const [reportMime, setReportMime] = React.useState('')
+  const [viewingReport, setViewingReport] = React.useState<{
+    url: string
+    name?: string
+    mime?: string
+  } | null>(null)
   const [lastSavedApptRx, setLastSavedApptRx] = React.useState<PrescriptionRecord | null>(null)
   const [notes, setNotes] = React.useState('')
   const [linkedScanId, setLinkedScanId] = React.useState('')
@@ -138,8 +151,6 @@ export function HistoryVaultPage({
   const [compareBlendPct, setCompareBlendPct] = React.useState(50)
   const [blinkShowAfter, setBlinkShowAfter] = React.useState(true)
   const [abcdeChecked, setAbcdeChecked] = React.useState<string[]>([])
-  const [showVisitBrief, setShowVisitBrief] = React.useState(false)
-  const [briefDateLabel] = React.useState(() => new Date().toLocaleDateString())
 
   React.useEffect(() => {
     if (!showCompare || compareViewMode !== 'blink') return
@@ -239,27 +250,28 @@ export function HistoryVaultPage({
   }
 
   const handleReportFileSelect = (file: File | null) => {
-    if (reportPreviewUrl) {
-      URL.revokeObjectURL(reportPreviewUrl)
-    }
     if (!file) {
       setReportFileName('')
       setReportPreviewUrl('')
+      setReportMime('')
       return
     }
-    setReportFileName(file.name)
-    if (file.type.startsWith('image/')) {
-      setReportPreviewUrl(URL.createObjectURL(file))
-    } else {
-      setReportPreviewUrl('')
-    }
-    setRxError('')
+    void readReportFileAsDataUrl(file)
+      .then((encoded) => {
+        setReportFileName(encoded.name)
+        setReportPreviewUrl(encoded.dataUrl)
+        setReportMime(encoded.mime)
+        setRxError('')
+      })
+      .catch((err) => {
+        setReportFileName('')
+        setReportPreviewUrl('')
+        setReportMime('')
+        setRxError(err instanceof Error ? err.message : 'Could not read hospital report file.')
+      })
   }
 
   const resetForm = () => {
-    if (reportPreviewUrl) {
-      URL.revokeObjectURL(reportPreviewUrl)
-    }
     setDoctorName('')
     setClinicName('')
     setVisitDate(todayIsoDate())
@@ -270,6 +282,7 @@ export function HistoryVaultPage({
     setRecheckMode('offset')
     setReportFileName('')
     setReportPreviewUrl('')
+    setReportMime('')
     setNotes('')
     setLinkedScanId('')
     setMedications([createEmptyMedication()])
@@ -348,6 +361,9 @@ export function HistoryVaultPage({
           : {}),
         ...(cleanNotes ? { notes: cleanNotes } : {}),
         ...(cleanScanId ? { scanId: cleanScanId } : {}),
+        ...(reportFileName ? { reportName: reportFileName } : {}),
+        ...(reportPreviewUrl ? { reportDataUrl: reportPreviewUrl } : {}),
+        ...(reportMime ? { reportMime } : {}),
       }
 
       const saved = await savePrescription(user, payload)
@@ -420,112 +436,8 @@ export function HistoryVaultPage({
             <span>{t.tabPrescriptions}</span>
             <Badge variant="default">{prescriptions.length}</Badge>
           </button>
-
-          {(scans.length > 0 || prescriptions.length > 0) && (
-            <button
-              type="button"
-              data-testid="doctor-visit-brief-btn"
-              onClick={() => setShowVisitBrief((v) => !v)}
-              className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold transition-colors cursor-pointer ${
-                showVisitBrief
-                  ? 'bg-teal-700 text-white shadow-sm dark:bg-teal-600'
-                  : 'text-slate-700 hover:bg-white/80 dark:text-slate-200 dark:hover:bg-white/10'
-              }`}
-            >
-              <Printer className="h-4 w-4" />
-              <span>{showVisitBrief ? 'Hide Visit Brief' : 'Doctor Visit Brief (SOAP)'}</span>
-            </button>
-          )}
         </div>
       </Card>
-
-      {/* Skin Triage Clinical SOAP Visit Brief (Print / PDF Ready) */}
-      {showVisitBrief && (scans.length > 0 || prescriptions.length > 0) && (
-        <Card
-          data-testid="doctor-visit-brief-sheet"
-          className="space-y-4 border border-teal-500/35 bg-white dark:bg-[#071112]"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3 dark:border-white/12">
-            <div>
-              <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-teal-700 dark:text-teal-300">
-                Skin Triage Handoff Sheet · Educational Aid Only
-              </p>
-              <h3 className="text-base font-bold text-slate-900 dark:text-white">
-                Dermatologist Consultation Brief (SOAP Summary)
-              </h3>
-              <p className="text-xs text-slate-600 dark:text-slate-300">
-                Patient: {user.displayName || 'Patient'} · Generated {briefDateLabel} · Bring or print for your dermatology exam.
-              </p>
-            </div>
-            <div className="no-print flex items-center gap-2">
-              <Button type="button" size="sm" onClick={() => window.print()}>
-                <Printer className="h-4 w-4" />
-                Print / Save PDF
-              </Button>
-              <Button type="button" size="sm" variant="outline" onClick={() => setShowVisitBrief(false)}>
-                Close
-              </Button>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2 text-xs">
-            <div className="space-y-2 rounded-xl border border-slate-200 p-3 dark:border-white/12">
-              <p className="font-bold uppercase tracking-wider text-teal-700 dark:text-teal-300">
-                S · Subjective Skin Timeline &amp; Red Flags
-              </p>
-              <p className="text-slate-700 dark:text-slate-200">
-                <strong>Recorded Skin Spots:</strong>{' '}
-                {Array.from(new Set(scans.map((s) => s.spotLabel).filter(Boolean))).join(', ') || 'Not specified'}
-              </p>
-              <p className="text-slate-700 dark:text-slate-200">
-                <strong>Skin Flare Triggers:</strong>{' '}
-                {Array.from(new Set(scans.flatMap((s) => s.triggers || []))).join(', ') || 'None noted'}
-              </p>
-              <p className="text-slate-700 dark:text-slate-200">
-                <strong>Skin Red Flags Noted:</strong>{' '}
-                {Array.from(new Set(scans.flatMap((s) => s.redFlags || []))).join(', ') || 'None checked'}
-              </p>
-              {abcdeChecked.length > 0 && (
-                <p className="font-semibold text-red-700 dark:text-red-300">
-                  <strong>Patient ABCDE Spot Changes Flagged:</strong>{' '}
-                  {ABCDE_CHECKS.filter((c) => abcdeChecked.includes(c.id))
-                    .map((c) => c.label)
-                    .join(' · ')}
-                </p>
-              )}
-            </div>
-
-            <div className="space-y-2 rounded-xl border border-slate-200 p-3 dark:border-white/12">
-              <p className="font-bold uppercase tracking-wider text-teal-700 dark:text-teal-300">
-                O · Recent AI Skin Scan Logs &amp; Topicals Tried
-              </p>
-              {scans.slice(0, 3).map((s) => (
-                <div key={s.id} className="flex items-center justify-between gap-2 border-b border-slate-200/60 pb-1 last:border-0 dark:border-white/10">
-                  <span className="font-medium text-slate-900 dark:text-white">
-                    {new Date(s.createdAt).toLocaleDateString()} · {getDiseaseTranslation(lang, s.topClass).name}
-                    {s.spotLabel ? ` (${s.spotLabel})` : ''}
-                  </span>
-                  <Badge variant={s.riskTier}>
-                    {s.riskTier.toUpperCase()} · {(s.confidence * 100).toFixed(0)}%
-                  </Badge>
-                </div>
-              ))}
-              {prescriptions.slice(0, 3).map((rx) => (
-                <p key={rx.id} className="text-slate-700 dark:text-slate-200">
-                  <strong>Rx ({rx.doctorName}):</strong>{' '}
-                  {rx.medications.map((m) => m.name).join(', ')}{' '}
-                  <span className={rx.outcome === 'irritated' ? 'font-semibold text-red-600 dark:text-red-300' : 'text-teal-700 dark:text-teal-300'}>
-                    [{rx.outcome || 'ongoing'}]
-                  </span>
-                </p>
-              ))}
-            </div>
-          </div>
-          <p className="text-[11px] text-slate-500 dark:text-slate-400">
-            Pre-Visit Dermatology Tip: Avoid heavy makeup, tinted creams, or nail polish on affected areas before your Total Body Skin Exam.
-          </p>
-        </Card>
-      )}
 
       {activeTab === 'scans' ? (
         <div className="space-y-4">
@@ -1242,6 +1154,55 @@ export function HistoryVaultPage({
                     ))}
                   </div>
 
+                  {(rx.reportUrl || rx.reportName || extractLegacyReportName(rx.notes)) && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-teal-500/25 bg-teal-50/70 px-3 py-2 text-xs dark:border-teal-400/25 dark:bg-teal-950/35">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <FileText className="h-4 w-4 shrink-0 text-teal-700 dark:text-teal-300" />
+                        <span className="truncate font-semibold text-slate-900 dark:text-white">
+                          Hospital Report: {rx.reportName || extractLegacyReportName(rx.notes)}
+                        </span>
+                      </div>
+                      {rx.reportUrl ? (
+                        <div className="no-print flex flex-wrap items-center gap-1.5">
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="secondary"
+                            data-testid={`view-report-btn-${rx.id}`}
+                            onClick={() =>
+                              setViewingReport({
+                                url: rx.reportUrl || '',
+                                name: rx.reportName || extractLegacyReportName(rx.notes) || 'Hospital Report',
+                                mime: rx.reportMime,
+                              })
+                            }
+                          >
+                            <Eye className="h-3.5 w-3.5" />
+                            <span>View Report</span>
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            onClick={() =>
+                              downloadReportFile(
+                                rx.reportUrl || '',
+                                rx.reportName || extractLegacyReportName(rx.notes) || 'hospital-report',
+                              )
+                            }
+                          >
+                            <Download className="h-3.5 w-3.5" />
+                            <span>Download</span>
+                          </Button>
+                        </div>
+                      ) : (
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                          Re-upload report to preview file
+                        </span>
+                      )}
+                    </div>
+                  )}
+
                   {rx.notes && (
                     <p className="rounded-xl bg-slate-50 px-3 py-2 text-xs text-slate-700 border border-slate-200/70 dark:bg-white/8 dark:text-slate-200 dark:border-white/15">
                       {rx.notes}
@@ -1317,6 +1278,14 @@ export function HistoryVaultPage({
           )}
         </div>
       )}
+
+      <HospitalReportModal
+        open={Boolean(viewingReport)}
+        reportUrl={viewingReport?.url || ''}
+        reportName={viewingReport?.name}
+        reportMime={viewingReport?.mime}
+        onClose={() => setViewingReport(null)}
+      />
     </div>
   )
 }

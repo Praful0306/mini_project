@@ -124,6 +124,9 @@ def ensure_schema() -> None:
             "ALTER TABLE prescriptions ADD COLUMN IF NOT EXISTS outcome TEXT NOT NULL DEFAULT 'ongoing'",
             "ALTER TABLE prescriptions ADD COLUMN IF NOT EXISTS follow_up_time TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE prescriptions ADD COLUMN IF NOT EXISTS reminder_minutes INTEGER NOT NULL DEFAULT 1440",
+            "ALTER TABLE prescriptions ADD COLUMN IF NOT EXISTS report_name TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE prescriptions ADD COLUMN IF NOT EXISTS report_key TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE prescriptions ADD COLUMN IF NOT EXISTS report_data TEXT NOT NULL DEFAULT ''",
             """
             CREATE TABLE IF NOT EXISTS user_settings (
               uid TEXT PRIMARY KEY,
@@ -631,7 +634,59 @@ def delete_user_scan(uid: str, scan_id: str) -> None:
                         pass
 
 
-def _normalize_rx_row(row) -> dict:
+def _decode_data_url_report(data_url: str) -> tuple[bytes, str] | None:
+    if not data_url or not data_url.startswith("data:"):
+        return None
+    try:
+        header, b64 = data_url.split(",", 1)
+        mime = header.split(";")[0].replace("data:", "").strip().lower()
+        if mime == "image/jpg":
+            mime = "image/jpeg"
+        if mime not in {"application/pdf", "image/png", "image/jpeg", "image/webp"}:
+            return None
+        raw = base64.b64decode(b64, validate=True)
+        if len(raw) > 4 * 1024 * 1024:
+            return None
+        return raw, mime
+    except Exception:
+        return None
+
+
+def _upload_report_data_url(s3, key: str, data_url: str) -> str:
+    if not s3:
+        return ""
+    parsed = _decode_data_url_report(data_url)
+    if not parsed:
+        return ""
+    raw, mime = parsed
+    try:
+        s3.put_object(
+            Bucket=NEON_STORAGE_BUCKET,
+            Key=key,
+            Body=raw,
+            ContentType=mime,
+        )
+        return key
+    except Exception:
+        return ""
+
+
+def _infer_report_mime(report_name: str, report_url: str) -> str:
+    if report_url.startswith("data:"):
+        return report_url.split(";", 1)[0].replace("data:", "").strip().lower()
+    low = (report_name or "").lower()
+    if low.endswith(".pdf"):
+        return "application/pdf"
+    if low.endswith(".png"):
+        return "image/png"
+    if low.endswith(".webp"):
+        return "image/webp"
+    if low.endswith(".jpg") or low.endswith(".jpeg"):
+        return "image/jpeg"
+    return ""
+
+
+def _normalize_rx_row(row, s3=None) -> dict:
     (
         rx_id,
         row_uid,
@@ -646,8 +701,13 @@ def _normalize_rx_row(row) -> dict:
         outcome,
         notes,
         scan_id,
+        report_name,
+        report_key,
+        report_data,
         created_at,
     ) = row
+    report_url = _presign_get(s3, report_key) or (report_data or "")
+    clean_report_name = report_name or ""
     return {
         "id": rx_id,
         "uid": row_uid,
@@ -662,6 +722,9 @@ def _normalize_rx_row(row) -> dict:
         "outcome": outcome if outcome in {"helped", "irritated", "ongoing"} else "ongoing",
         "notes": notes or "",
         "scanId": scan_id or "",
+        "reportName": clean_report_name,
+        "reportUrl": report_url,
+        "reportMime": _infer_report_mime(clean_report_name, report_url),
         "createdAt": created_at.isoformat() if hasattr(created_at, "isoformat") else str(created_at),
     }
 
@@ -670,13 +733,14 @@ def list_user_prescriptions(uid: str) -> list[dict]:
     if not DATABASE_URL:
         return []
     ensure_schema()
+    s3 = _s3_client()
     with psycopg.connect(DATABASE_URL) as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
                 SELECT id, uid, doctor_name, clinic_name, visit_date, condition,
                        medications, follow_up_date, follow_up_time, reminder_minutes,
-                       outcome, notes, scan_id, created_at
+                       outcome, notes, scan_id, report_name, report_key, report_data, created_at
                 FROM prescriptions
                 WHERE uid = %s
                 ORDER BY created_at DESC
@@ -685,7 +749,7 @@ def list_user_prescriptions(uid: str) -> list[dict]:
                 (uid,),
             )
             rows = cur.fetchall()
-    return [_normalize_rx_row(row) for row in rows]
+    return [_normalize_rx_row(row, s3=s3) for row in rows]
 
 
 def create_user_prescription(uid: str, body: dict) -> dict:
@@ -723,6 +787,22 @@ def create_user_prescription(uid: str, body: dict) -> dict:
     notes = str(body.get("notes") or "")[:2000]
     scan_id = str(body.get("scanId") or "")[:120]
 
+    report_name = str(body.get("reportName") or "").strip()[:180]
+    raw_report_url = str(body.get("reportDataUrl") or "").strip()
+    parsed_report = _decode_data_url_report(raw_report_url)
+    s3 = _s3_client() if parsed_report else None
+    report_key = ""
+    report_data = ""
+    report_mime = ""
+    if parsed_report:
+        _, report_mime = parsed_report
+        ext = "pdf" if report_mime == "application/pdf" else report_mime.split("/")[-1]
+        if ext == "jpeg":
+            ext = "jpg"
+        report_key = _upload_report_data_url(s3, f"prescriptions/{uid}/{rx_id}/report.{ext}", raw_report_url)
+        if not report_key:
+            report_data = raw_report_url
+
     with psycopg.connect(DATABASE_URL) as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -730,9 +810,9 @@ def create_user_prescription(uid: str, body: dict) -> dict:
                 INSERT INTO prescriptions (
                   id, uid, doctor_name, clinic_name, visit_date, condition,
                   medications, follow_up_date, follow_up_time, reminder_minutes,
-                  outcome, notes, scan_id, created_at
+                  outcome, notes, scan_id, report_name, report_key, report_data, created_at
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     rx_id,
@@ -748,10 +828,14 @@ def create_user_prescription(uid: str, body: dict) -> dict:
                     outcome,
                     notes,
                     scan_id,
+                    report_name,
+                    report_key,
+                    report_data,
                     now,
                 ),
             )
 
+    report_url = _presign_get(s3, report_key) or report_data
     return {
         "id": rx_id,
         "uid": uid,
@@ -766,6 +850,9 @@ def create_user_prescription(uid: str, body: dict) -> dict:
         "outcome": outcome,
         "notes": notes,
         "scanId": scan_id,
+        "reportName": report_name,
+        "reportUrl": report_url,
+        "reportMime": report_mime or _infer_report_mime(report_name, report_url),
         "createdAt": now.isoformat(),
     }
 
@@ -774,6 +861,7 @@ def update_user_prescription(uid: str, rx_id: str, body: dict) -> dict | None:
     if not DATABASE_URL:
         return None
     ensure_schema()
+    s3 = _s3_client()
     updates: list[str] = []
     params: list = []
     if "outcome" in body:
@@ -803,12 +891,12 @@ def update_user_prescription(uid: str, rx_id: str, body: dict) -> dict | None:
                 WHERE id = %s AND uid = %s
                 RETURNING id, uid, doctor_name, clinic_name, visit_date, condition,
                           medications, follow_up_date, follow_up_time, reminder_minutes,
-                          outcome, notes, scan_id, created_at
+                          outcome, notes, scan_id, report_name, report_key, report_data, created_at
                 """,
                 params,
             )
             row = cur.fetchone()
-    return _normalize_rx_row(row) if row else None
+    return _normalize_rx_row(row, s3=s3) if row else None
 
 
 def delete_user_prescription(uid: str, rx_id: str) -> None:
@@ -816,7 +904,18 @@ def delete_user_prescription(uid: str, rx_id: str) -> None:
         return
     with psycopg.connect(DATABASE_URL) as conn:
         with conn.cursor() as cur:
-            cur.execute("DELETE FROM prescriptions WHERE id = %s AND uid = %s", (rx_id, uid))
+            cur.execute(
+                "DELETE FROM prescriptions WHERE id = %s AND uid = %s RETURNING report_key",
+                (rx_id, uid),
+            )
+            deleted = cur.fetchone()
+    if deleted and deleted[0]:
+        s3 = _s3_client()
+        if s3:
+            try:
+                s3.delete_object(Bucket=NEON_STORAGE_BUCKET, Key=deleted[0])
+            except Exception:
+                pass
 
 
 def list_user_doctors(uid: str) -> list[dict]:

@@ -3,10 +3,13 @@ import {
   CalendarClock,
   CheckCircle2,
   Clock,
+  Eye,
+  FileText,
   FileUp,
   Sparkles,
   X,
 } from 'lucide-react'
+import { isPdfReport, openReportInNewTab } from '@/lib/reportFile'
 import { Badge, Input } from '@/components/ui/primitives'
 import {
   computeRecheckDate,
@@ -138,16 +141,28 @@ export function RecheckAutoScheduler({
 
           {reportFileName ? (
             <div className="flex items-center gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1.5">
-              {reportPreviewUrl && (
+              {reportPreviewUrl && !isPdfReport(reportPreviewUrl, reportFileName) ? (
                 <img
                   src={reportPreviewUrl}
                   alt="Uploaded hospital report preview"
                   className="h-8 w-8 rounded-md object-cover border border-white/20"
                 />
+              ) : (
+                <FileText className="h-4 w-4 shrink-0 text-emerald-700 dark:text-emerald-300" />
               )}
               <span className="max-w-[200px] truncate text-xs font-semibold text-emerald-800 dark:text-emerald-200">
                 {reportFileName}
               </span>
+              {reportPreviewUrl && (
+                <button
+                  type="button"
+                  onClick={() => openReportInNewTab(reportPreviewUrl)}
+                  className="inline-flex items-center gap-1 rounded-md bg-emerald-600/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-600/25 dark:text-emerald-200 cursor-pointer"
+                >
+                  <Eye className="h-3 w-3" />
+                  <span>Preview</span>
+                </button>
+              )}
             </div>
           ) : (
             <span className="text-[11px] text-slate-600 dark:text-slate-400">

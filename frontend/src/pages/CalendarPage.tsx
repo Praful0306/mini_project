@@ -11,6 +11,8 @@ import {
   Clock,
   Download,
   ExternalLink,
+  Eye,
+  FileText,
   FolderHeart,
   Mail,
   MapPin,
@@ -18,6 +20,7 @@ import {
   Stethoscope,
   Trash2,
 } from 'lucide-react'
+import { HospitalReportModal } from '@/components/calendar/HospitalReportModal'
 import {
   RecheckAutoScheduler,
   type RecheckMode,
@@ -29,6 +32,11 @@ import {
   downloadCalendarIcs,
   getUpcomingAppointments,
 } from '@/lib/calendar'
+import {
+  downloadReportFile,
+  extractLegacyReportName,
+  readReportFileAsDataUrl,
+} from '@/lib/reportFile'
 import {
   removePrescription,
   savePrescription,
@@ -102,6 +110,12 @@ export function CalendarPage({
   const [recheckMode, setRecheckMode] = React.useState<RecheckMode>('offset')
   const [reportFileName, setReportFileName] = React.useState('')
   const [reportPreviewUrl, setReportPreviewUrl] = React.useState('')
+  const [reportMime, setReportMime] = React.useState('')
+  const [viewingReport, setViewingReport] = React.useState<{
+    url: string
+    name?: string
+    mime?: string
+  } | null>(null)
   const [medicationNote, setMedicationNote] = React.useState('')
   const [notes, setNotes] = React.useState('')
   const [saving, setSaving] = React.useState(false)
@@ -175,15 +189,25 @@ export function CalendarPage({
   }, [allDatedAppointments, selectedDayFilter])
 
   const handleReportFileSelect = (file: File | null) => {
-    if (reportPreviewUrl) URL.revokeObjectURL(reportPreviewUrl)
     if (!file) {
       setReportFileName('')
       setReportPreviewUrl('')
+      setReportMime('')
       return
     }
-    setReportFileName(file.name)
-    setReportPreviewUrl(file.type.startsWith('image/') ? URL.createObjectURL(file) : '')
-    setFormError('')
+    void readReportFileAsDataUrl(file)
+      .then((encoded) => {
+        setReportFileName(encoded.name)
+        setReportPreviewUrl(encoded.dataUrl)
+        setReportMime(encoded.mime)
+        setFormError('')
+      })
+      .catch((err) => {
+        setReportFileName('')
+        setReportPreviewUrl('')
+        setReportMime('')
+        setFormError(err instanceof Error ? err.message : 'Could not read hospital report file.')
+      })
   }
 
   const handleSaveReminder = async (e: React.FormEvent) => {
@@ -220,12 +244,15 @@ export function CalendarPage({
         followUpTime: followUpTime.trim() || '10:00',
         reminderMinutes,
         ...(combinedNotes ? { notes: combinedNotes } : {}),
+        ...(reportFileName ? { reportName: reportFileName } : {}),
+        ...(reportPreviewUrl ? { reportDataUrl: reportPreviewUrl } : {}),
+        ...(reportMime ? { reportMime } : {}),
       })
       onPrescriptionSaved(saved)
       setLastSavedRx(saved)
-      if (reportPreviewUrl) URL.revokeObjectURL(reportPreviewUrl)
       setReportFileName('')
       setReportPreviewUrl('')
+      setReportMime('')
       setDoctorName('')
       setClinicName('')
       setMedicationNote('')
@@ -625,6 +652,53 @@ export function CalendarPage({
                     </button>
                   </div>
 
+                  {(rx.reportUrl || rx.reportName || extractLegacyReportName(rx.notes)) && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-teal-500/25 bg-teal-50/70 px-3 py-1.5 text-xs dark:border-teal-400/25 dark:bg-teal-950/35">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <FileText className="h-3.5 w-3.5 shrink-0 text-teal-700 dark:text-teal-300" />
+                        <span className="truncate font-semibold text-slate-900 dark:text-white">
+                          {rx.reportName || extractLegacyReportName(rx.notes)}
+                        </span>
+                      </div>
+                      {rx.reportUrl ? (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="secondary"
+                            onClick={() =>
+                              setViewingReport({
+                                url: rx.reportUrl || '',
+                                name: rx.reportName || extractLegacyReportName(rx.notes) || 'Hospital Report',
+                                mime: rx.reportMime,
+                              })
+                            }
+                          >
+                            <Eye className="h-3 w-3" />
+                            <span>View Report</span>
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            onClick={() =>
+                              downloadReportFile(
+                                rx.reportUrl || '',
+                                rx.reportName || extractLegacyReportName(rx.notes) || 'hospital-report',
+                              )
+                            }
+                          >
+                            <Download className="h-3 w-3" />
+                          </Button>
+                        </div>
+                      ) : (
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                          Re-upload to preview
+                        </span>
+                      )}
+                    </div>
+                  )}
+
                   {rx.notes && (
                     <p className="rounded-lg bg-slate-100/70 px-3 py-1.5 text-xs text-slate-600 dark:bg-white/6 dark:text-slate-300">
                       {rx.notes}
@@ -698,6 +772,14 @@ export function CalendarPage({
           </div>
         )}
       </div>
+
+      <HospitalReportModal
+        open={Boolean(viewingReport)}
+        reportUrl={viewingReport?.url || ''}
+        reportName={viewingReport?.name}
+        reportMime={viewingReport?.mime}
+        onClose={() => setViewingReport(null)}
+      />
     </div>
   )
 }

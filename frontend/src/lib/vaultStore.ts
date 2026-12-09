@@ -140,7 +140,14 @@ export async function savePrescription(
 ): Promise<PrescriptionRecord> {
   const createdAt = new Date().toISOString()
   if (user.isDemo) {
-    const item: PrescriptionRecord = { ...payload, uid: user.uid, createdAt, id: crypto.randomUUID() }
+    const { reportDataUrl, ...rest } = payload
+    const item: PrescriptionRecord = {
+      ...rest,
+      ...(reportDataUrl ? { reportUrl: reportDataUrl } : {}),
+      uid: user.uid,
+      createdAt,
+      id: crypto.randomUUID(),
+    }
     const next = [item, ...readLocal<PrescriptionRecord>(user.uid, 'prescriptions')]
     writeLocal(user.uid, 'prescriptions', next)
     return item
